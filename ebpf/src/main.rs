@@ -25,10 +25,10 @@ pub struct FrameRecord {
     pub buffer: u64,
 }
 
-// 256 KiB ring — power-of-2 multiple of 4K page size, enough to absorb
-// a few hundred frames of backlog if user-space stalls.
+// 64 KiB ring — power-of-2 multiple of 4K page size (~2,730 records = >22s of
+// 120 FPS backlog), keeping per-PID locked kernel memory lean for 24/7 daemons.
 #[map]
-static RING_BUF: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
+static RING_BUF: RingBuf = RingBuf::with_byte_size(64 * 1024, 0);
 
 #[uprobe]
 pub fn kala_frame_probe(ctx: ProbeContext) -> u32 {

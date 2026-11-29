@@ -364,6 +364,6 @@ fn main() {
         "           rss {rss_start} -> {rss_end} kB ({sign}{slope:.1} kB/min over {rss_duration_str})"
     );
     println!(
-        "           ring drops {ring_drops} | max occupancy {max_burst_seen}/256 KB | minflt {minflt}"
+        "           ring drops {ring_drops} | max occupancy {max_burst_seen}/64 KB | minflt {minflt}"
     );
 }
