@@ -11,7 +11,7 @@ name = "kala-ebpf-kernel"
 path = "src/main.rs"
 
 [dependencies]
-aya-ebpf = "0.1.1"
+aya-ebpf = "0.3.0"
 
 [profile.dev]
 opt-level = 3
