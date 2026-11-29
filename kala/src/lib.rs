@@ -57,6 +57,7 @@ mod loader;
 mod tracker;
 mod uprobe;
 
+pub mod resolver;
 pub mod wire;
 
 #[cfg(test)]

@@ -11,43 +11,9 @@ use aya::{
 
 use crate::error::{ProbeError, Result};
 use crate::loader;
+use crate::resolver::{self, DEFAULT_LIBGUI_PATH};
 
 const PROGRAM_NAME: &str = "kala_frame_probe";
-const LIBGUI_PATH: &str = "/system/lib64/libgui.so";
-
-// Mangled `android::Surface::queueBuffer` family symbols. AOSP has
-// refactored the signature several times; we try the most reliable
-// entry first and fall back to internal overloads.
-//
-// 1. `Surface::hook_queueBuffer(ANativeWindow*, ANativeWindowBuffer*, int)`
-//    — the C-API trampoline used by every NDK / GL / Vulkan caller.
-//      Signature has been stable since the very first Surface
-//      implementation, so this is the most reliable probe point on
-//      modern devices.
-//
-// 2. `Surface::queueBufferInternal(ANativeWindow*, ANativeWindowBuffer*, int)`
-//    — worker function called from inside hook_queueBuffer. Useful
-//      if a vendor inlines (1) away.
-//
-// 3. Original AOSP <= 10 entry, before the sp<GraphicBuffer> refactor.
-//
-// 4. Same as (3) with the extra SurfaceQueueBufferOutput* parameter.
-//
-// 5. Modern overload taking `sp<GraphicBuffer>&&`. Less ideal because
-//    arg(1) here is a smart-pointer, not a raw buffer ptr — still
-//    works as a uniqueness key for dedup, though.
-const QUEUE_BUFFER_SYMBOLS: &[&str] = &[
-    // hook_queueBuffer (C trampoline) — best probe point on modern Android.
-    "_ZN7android7Surface16hook_queueBufferEP13ANativeWindowP19ANativeWindowBufferi",
-    // queueBufferInternal (called by hook_queueBuffer).
-    "_ZN7android7Surface19queueBufferInternalEP13ANativeWindowP19ANativeWindowBufferi",
-    // Legacy direct entries (AOSP <= 10).
-    "_ZN7android7Surface11queueBufferEP19ANativeWindowBufferi",
-    "_ZN7android7Surface11queueBufferEP19ANativeWindowBufferiPNS_24SurfaceQueueBufferOutputE",
-    // Modern sp<GraphicBuffer> overloads (AOSP 12+).
-    "_ZN7android7Surface11queueBufferEONS_2spINS_13GraphicBufferEEEiPNS_24SurfaceQueueBufferOutputE",
-    "_ZN7android7Surface11queueBufferERKNS_2spINS_13GraphicBufferEEERKNS1_INS_5FenceEEEPNS_24SurfaceQueueBufferOutputE",
-];
 
 pub struct QueueBufferProbe {
     bpf: Ebpf,
@@ -61,6 +27,10 @@ pub struct QueueBufferProbe {
 
 impl QueueBufferProbe {
     /// Attach a fresh eBPF program to the given PID.
+    ///
+    /// Uses dynamic ELF symbol discovery on [`DEFAULT_LIBGUI_PATH`] first and
+    /// automatically falls back to [`resolver::FALLBACK_QUEUE_BUFFER_SYMBOLS`]
+    /// if discovery fails or no dynamically discovered symbol can be attached.
     pub fn attach(pid: i32) -> Result<Self> {
         let mut bpf = loader::load()?;
 
@@ -73,8 +43,8 @@ impl QueueBufferProbe {
 
             let mut attached = false;
             let mut last_err: Option<ProbeError> = None;
-            for symbol in QUEUE_BUFFER_SYMBOLS {
-                match program.attach(Some(*symbol), 0, LIBGUI_PATH, Some(pid)) {
+            for candidate in resolver::default_candidates() {
+                match program.attach(Some(candidate.name()), 0, DEFAULT_LIBGUI_PATH, Some(pid)) {
                     Ok(_) => {
                         attached = true;
                         break;

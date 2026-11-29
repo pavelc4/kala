@@ -1,0 +1,410 @@
+//! Dynamic ELF symbol resolver for `android::Surface::queueBuffer`.
+//!
+//! Android refactors `libgui.so`'s `Surface::queueBuffer` overloads across
+//! releases (e.g. `ANativeWindowBuffer*` in AOSP 9-15, `sp<GraphicBuffer>&&`
+//! in Android 16, `SurfaceQueueBufferInput` and `queueBufferImpl` in Android 17).
+//!
+//! Instead of relying solely on a hardcoded table of mangled C++ names, this
+//! module inspects the target ELF's `.dynsym` and `.symtab` tables first,
+//! ranks every matching `android::Surface` queue-buffer entry point by ABI
+//! compatibility with the eBPF probe (`ctx.arg(1)`), and appends the hardcoded
+//! defaults as a fallback if dynamic discovery fails or yields no attachable
+//! symbol.
+
+use std::{borrow::Cow, fs, io, path::Path, sync::OnceLock};
+
+use object::{Object, ObjectSymbol, SymbolKind};
+use thiserror::Error;
+
+/// Default path to Android's 64-bit `libgui.so` shared library.
+pub const DEFAULT_LIBGUI_PATH: &str = "/system/lib64/libgui.so";
+
+/// Hardcoded fallback symbols tried if dynamic ELF inspection fails or
+/// returns no attachable candidate.
+///
+/// Ordered from the most stable C-API trampoline (`hook_queueBuffer`) down to
+/// version-specific C++ overloads spanning Android 9 through Android 17.
+pub const FALLBACK_QUEUE_BUFFER_SYMBOLS: &[&str] = &[
+    // C-API trampoline (static: arg(0)=ANativeWindow*, arg(1)=ANativeWindowBuffer*).
+    "_ZN7android7Surface16hook_queueBufferEP13ANativeWindowP19ANativeWindowBufferi",
+    // Direct member overloads taking raw ANativeWindowBuffer* (Android 9-15 / early 16).
+    "_ZN7android7Surface11queueBufferEP19ANativeWindowBufferi",
+    "_ZN7android7Surface11queueBufferEP19ANativeWindowBufferiPNS_24SurfaceQueueBufferOutputE",
+    // Modern sp<GraphicBuffer> overloads (Android 15 QPR2-17).
+    "_ZN7android7Surface11queueBufferERKNS_2spINS_13GraphicBufferEEERKNS1_INS_5FenceEEEPNS_24SurfaceQueueBufferOutputE",
+    "_ZN7android7Surface11queueBufferEONS_2spINS_13GraphicBufferEEEiPNS_24SurfaceQueueBufferOutputE",
+    "_ZN7android7Surface11queueBufferERKNS_2spINS_13GraphicBufferEEERKNS_23SurfaceQueueBufferInputEPNS_24SurfaceQueueBufferOutputE",
+    // Unified implementation called by queueBuffer overloads (Android 17+).
+    "_ZN7android7Surface15queueBufferImplERKNS_2spINS_13GraphicBufferEEERKNS1_INS_5FenceEEEPKNS_23SurfaceQueueBufferInputEPNS_24SurfaceQueueBufferOutputE",
+    // Interceptor worker (static: arg(0)=ANativeWindow*, arg(1)=ANativeWindowBuffer*).
+    "_ZN7android7Surface19queueBufferInternalEP13ANativeWindowP19ANativeWindowBufferi",
+];
+
+// Cached resolution for the default system library path so attaching multiple
+// PIDs parses `/system/lib64/libgui.so` only once per process.
+// `OnceLock` is Rust's thread-safe lazy singleton (analogous to Python's
+// `@functools.lru_cache(maxsize=1)` with built-in thread synchronization).
+static DEFAULT_CANDIDATES: OnceLock<Vec<ResolvedSymbol>> = OnceLock::new();
+
+/// Errors that can occur during dynamic ELF symbol discovery.
+#[derive(Debug, Error)]
+pub enum ResolveError {
+    /// Reading the shared library from disk failed.
+    #[error("failed to read shared library: {0}")]
+    Io(#[from] io::Error),
+
+    /// Parsing the ELF headers or symbol tables failed.
+    #[error("failed to parse ELF binary: {0}")]
+    Elf(#[from] object::Error),
+}
+
+/// Origin of a resolved symbol candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolutionSource {
+    /// Discovered dynamically from the target ELF's `.dynsym` or `.symtab`.
+    Dynamic,
+    /// Supplied from [`FALLBACK_QUEUE_BUFFER_SYMBOLS`].
+    Fallback,
+}
+
+/// Priority tier assigned to a `Surface` queue-buffer symbol.
+///
+/// Variants are ordered from highest priority (lowest discriminant) to lowest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SymbolTier {
+    /// `Surface::hook_queueBuffer(ANativeWindow*, ANativeWindowBuffer*, ...)`.
+    /// Static C trampoline whose `arg(1)` is always a raw `ANativeWindowBuffer*`.
+    HookQueueBuffer,
+    /// Any other non-deprecated `Surface::hook_queueBuffer` overload.
+    HookQueueBufferGeneric,
+    /// `Surface::queueBuffer(ANativeWindowBuffer*, ...)`.
+    /// Non-static method whose `arg(1)` is a raw `ANativeWindowBuffer*`.
+    QueueBufferRaw,
+    /// `Surface::queueBuffer` overload taking `sp<GraphicBuffer>` in `arg(1)`.
+    QueueBufferGraphicBuffer,
+    /// `Surface::queueBufferImpl` taking `GraphicBuffer` or `ANativeWindowBuffer`.
+    QueueBufferImpl,
+    /// `Surface::queueBufferInternal(ANativeWindow*, ANativeWindowBuffer*, ...)`.
+    QueueBufferInternal,
+    /// Any other non-deprecated `Surface::queueBuffer` overload (future-proofing).
+    QueueBufferOther,
+    /// Hardcoded fallback symbol appended after dynamic candidates.
+    HardcodedFallback,
+}
+
+/// A candidate symbol to attach the frame-time uprobe to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedSymbol {
+    // `Cow<'static, str>` avoids heap allocation for static fallback strings
+    // while owning `String`s discovered dynamically from ELF files.
+    name: Cow<'static, str>,
+    source: ResolutionSource,
+    tier: SymbolTier,
+    address: Option<u64>,
+}
+
+impl ResolvedSymbol {
+    /// Mangled C++ symbol name as it appears in the ELF symbol table.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether this candidate came from dynamic ELF parsing or static fallback.
+    #[must_use]
+    pub fn source(&self) -> ResolutionSource {
+        self.source
+    }
+
+    /// Priority tier assigned by the symbol classifier.
+    #[must_use]
+    pub fn tier(&self) -> SymbolTier {
+        self.tier
+    }
+
+    /// Symbol virtual address from the ELF table, if dynamically discovered.
+    #[must_use]
+    pub fn address(&self) -> Option<u64> {
+        self.address
+    }
+}
+
+/// Return the cached candidate list for [`DEFAULT_LIBGUI_PATH`].
+///
+/// Parses `/system/lib64/libgui.so` at most once per process; subsequent calls
+/// return a borrowed slice with zero allocations.
+#[must_use]
+pub fn default_candidates() -> &'static [ResolvedSymbol] {
+    DEFAULT_CANDIDATES.get_or_init(|| resolve_candidates_for_path(Path::new(DEFAULT_LIBGUI_PATH)))
+}
+
+/// Resolve ordered uprobe symbol candidates for the ELF binary at `path`.
+///
+/// Dynamic ELF discovery runs first. Every matching symbol is ranked by
+/// [`SymbolTier`], and any entries from [`FALLBACK_QUEUE_BUFFER_SYMBOLS`] not
+/// already present are appended at the end. If reading or parsing `path`
+/// fails, this returns the hardcoded fallback list directly.
+///
+/// # Arguments
+///
+/// * `path` - Filesystem path to `libgui.so`
+///
+/// # Returns
+///
+/// Non-empty, deduplicated vector of candidates ordered from highest to lowest
+/// attachment priority.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::Path;
+/// use kala_ebpf::resolver::{ResolutionSource, resolve_candidates_for_path};
+///
+/// // A missing path gracefully falls back to the hardcoded defaults.
+/// let candidates = resolve_candidates_for_path(Path::new("/nonexistent/libgui.so"));
+/// assert!(!candidates.is_empty());
+/// assert_eq!(candidates[0].source(), ResolutionSource::Fallback);
+/// ```
+#[must_use]
+pub fn resolve_candidates_for_path(path: &Path) -> Vec<ResolvedSymbol> {
+    let mut resolved = discover_symbols_in_path(path).unwrap_or_default();
+    append_fallbacks(&mut resolved);
+    resolved
+}
+
+/// Resolve ordered uprobe symbol candidates from raw ELF bytes with fallback.
+///
+/// Behaves identically to [`resolve_candidates_for_path`], operating on an
+/// in-memory byte slice instead of reading from disk.
+///
+/// # Arguments
+///
+/// * `elf_bytes` - Raw contents of an ELF shared library
+///
+/// # Returns
+///
+/// Non-empty, deduplicated vector of candidates with dynamic matches first and
+/// hardcoded fallbacks appended.
+#[must_use]
+pub fn resolve_candidates_from_bytes(elf_bytes: &[u8]) -> Vec<ResolvedSymbol> {
+    let mut resolved = discover_symbols_in_elf(elf_bytes).unwrap_or_default();
+    append_fallbacks(&mut resolved);
+    resolved
+}
+
+/// Dynamically discover `android::Surface` queue-buffer symbols in `path`.
+///
+/// Unlike [`resolve_candidates_for_path`], this returns **only** dynamically
+/// discovered symbols without appending fallbacks, and surfaces I/O or ELF
+/// parse errors.
+///
+/// # Arguments
+///
+/// * `path` - Filesystem path to an ELF shared object
+///
+/// # Returns
+///
+/// Ranked, deduplicated dynamic candidates found in the binary.
+///
+/// # Errors
+///
+/// Returns [`ResolveError::Io`] if `path` cannot be read, or
+/// [`ResolveError::Elf`] if the file is not a valid ELF binary.
+pub fn discover_symbols_in_path(path: &Path) -> Result<Vec<ResolvedSymbol>, ResolveError> {
+    let bytes = fs::read(path)?;
+    discover_symbols_in_elf(&bytes)
+}
+
+/// Dynamically discover `android::Surface` queue-buffer symbols in `elf_bytes`.
+///
+/// Scans both `.dynsym` (present on stripped Android system libraries) and
+/// `.symtab` (if unstripped), keeps only defined text/function symbols, and
+/// ranks matches deterministically.
+///
+/// # Arguments
+///
+/// * `elf_bytes` - Raw ELF file bytes
+///
+/// # Returns
+///
+/// Ranked, deduplicated dynamic candidates found in `elf_bytes`.
+///
+/// # Errors
+///
+/// Returns [`ResolveError::Elf`] if `elf_bytes` cannot be parsed as an ELF
+/// object.
+pub fn discover_symbols_in_elf(elf_bytes: &[u8]) -> Result<Vec<ResolvedSymbol>, ResolveError> {
+    let file = object::File::parse(elf_bytes)?;
+    let mut ranked: Vec<(SymbolTier, u8, ResolvedSymbol)> = Vec::new();
+
+    for sym in file.dynamic_symbols().chain(file.symbols()) {
+        if sym.kind() != SymbolKind::Text || !sym.is_definition() || sym.address() == 0 {
+            continue;
+        }
+        let Ok(name) = sym.name() else {
+            continue;
+        };
+        if let Some((tier, sub_rank)) = classify_symbol(name) {
+            ranked.push((
+                tier,
+                sub_rank,
+                ResolvedSymbol {
+                    name: Cow::Owned(name.to_owned()),
+                    source: ResolutionSource::Dynamic,
+                    tier,
+                    address: Some(sym.address()),
+                },
+            ));
+        }
+    }
+
+    ranked.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.name.len().cmp(&b.2.name.len()))
+            .then_with(|| a.2.name.cmp(&b.2.name))
+    });
+    ranked.dedup_by(|a, b| a.2.name == b.2.name);
+
+    Ok(ranked.into_iter().map(|(_, _, sym)| sym).collect())
+}
+
+fn append_fallbacks(resolved: &mut Vec<ResolvedSymbol>) {
+    resolved.reserve(FALLBACK_QUEUE_BUFFER_SYMBOLS.len());
+    for &fallback in FALLBACK_QUEUE_BUFFER_SYMBOLS {
+        if !resolved.iter().any(|existing| existing.name() == fallback) {
+            resolved.push(ResolvedSymbol {
+                name: Cow::Borrowed(fallback),
+                source: ResolutionSource::Fallback,
+                tier: SymbolTier::HardcodedFallback,
+                address: None,
+            });
+        }
+    }
+}
+
+/// Classify a mangled symbol name into a [`SymbolTier`] and secondary rank.
+///
+/// Returns `None` for non-`Surface` symbols, deprecated shims, batch methods
+/// (`queueBuffers`), internal locked helpers, and compiler clones whose
+/// calling convention may drop or reorder register arguments.
+pub(crate) fn classify_symbol(symbol: &str) -> Option<(SymbolTier, u8)> {
+    // Reject compiler-generated clones that can alter argument registers.
+    if symbol.contains(".part.")
+        || symbol.contains(".isra.")
+        || symbol.contains(".constprop.")
+        || symbol.contains(".cold")
+    {
+        return None;
+    }
+
+    let (method, params) = parse_android_surface_method(symbol)?;
+    if method.contains("DEPRECATED") {
+        return None;
+    }
+
+    match method {
+        "hook_queueBuffer" => {
+            if params.starts_with("P13ANativeWindowP19ANativeWindowBuffer") {
+                Some((SymbolTier::HookQueueBuffer, 0))
+            } else {
+                Some((SymbolTier::HookQueueBufferGeneric, 0))
+            }
+        }
+        "queueBuffer" => {
+            if params.starts_with("P19ANativeWindowBuffer") {
+                Some((SymbolTier::QueueBufferRaw, 0))
+            } else if params.contains("13GraphicBuffer") {
+                // Prefer `(const sp<GraphicBuffer>&, const sp<Fence>&, ...)`
+                // because `hook_queueBuffer` delegates directly to it.
+                let sub_rank = if params.contains("5Fence") {
+                    0
+                } else if params.starts_with("ONS_2sp") {
+                    1
+                } else {
+                    2
+                };
+                Some((SymbolTier::QueueBufferGraphicBuffer, sub_rank))
+            } else {
+                Some((SymbolTier::QueueBufferOther, 0))
+            }
+        }
+        "queueBufferImpl" => {
+            if params.contains("13GraphicBuffer") || params.contains("19ANativeWindowBuffer") {
+                Some((SymbolTier::QueueBufferImpl, 0))
+            } else {
+                None
+            }
+        }
+        "queueBufferInternal" => {
+            if params.starts_with("P13ANativeWindowP19ANativeWindowBuffer") {
+                Some((SymbolTier::QueueBufferInternal, 0))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Parse an Itanium C++ ABI nested-name symbol belonging to `android::Surface::<method>`.
+///
+/// Also accepts `android::gui::Surface::<method>` and inline ABI namespaces
+/// such as `android::__1::Surface::<method>`. Returns `(method_name, params)`
+/// without heap allocation.
+pub(crate) fn parse_android_surface_method(symbol: &str) -> Option<(&str, &str)> {
+    let mut rest = symbol
+        .strip_prefix("_ZNK")
+        .or_else(|| symbol.strip_prefix("_ZN"))?;
+
+    let mut segments = [""; 4];
+    let mut count = 0usize;
+
+    while let Some(&first) = rest.as_bytes().first() {
+        if first == b'E' {
+            let params = &rest[1..];
+            return match &segments[..count] {
+                ["android", "Surface", method] => Some((method, params)),
+                ["android", ns, "Surface", method] if *ns == "gui" || ns.starts_with("__") => {
+                    Some((method, params))
+                }
+                _ => None,
+            };
+        }
+
+        if !first.is_ascii_digit() || count >= segments.len() {
+            // Stop on templates (`I`), local names (`L`), std substitutions, or deeper scopes.
+            return None;
+        }
+
+        let (ident, after_ident) = take_itanium_ident(rest)?;
+        rest = skip_abi_tags(after_ident)?;
+        segments[count] = ident;
+        count += 1;
+    }
+
+    None
+}
+
+/// Consume a `<decimal_len><ident>` Itanium ABI source-name component.
+fn take_itanium_ident(input: &str) -> Option<(&str, &str)> {
+    let digits_end = input.as_bytes().iter().position(|b| !b.is_ascii_digit())?;
+    if digits_end == 0 {
+        return None;
+    }
+    let len: usize = input[..digits_end].parse().ok()?;
+    let after_len = &input[digits_end..];
+    if len == 0 || after_len.len() < len || !after_len.is_char_boundary(len) {
+        return None;
+    }
+    Some((&after_len[..len], &after_len[len..]))
+}
+
+/// Skip zero or more Itanium C++ ABI tags (`B<len><tag>`) attached to an identifier.
+fn skip_abi_tags(mut input: &str) -> Option<&str> {
+    while let Some(after_b) = input.strip_prefix('B') {
+        let (_, next) = take_itanium_ident(after_b)?;
+        input = next;
+    }
+    Some(input)
+}
