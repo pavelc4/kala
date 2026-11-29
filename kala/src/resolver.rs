@@ -11,7 +11,16 @@
 //! defaults as a fallback if dynamic discovery fails or yields no attachable
 //! symbol.
 
-use std::{borrow::Cow, fs, io, path::Path, sync::OnceLock};
+use std::{
+    borrow::Cow,
+    fs::File,
+    io,
+    os::fd::AsRawFd,
+    path::Path,
+    ptr::{self, NonNull},
+    slice,
+    sync::OnceLock,
+};
 
 use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
 use thiserror::Error;
@@ -204,9 +213,10 @@ pub fn resolve_candidates_from_bytes(elf_bytes: &[u8]) -> Vec<ResolvedSymbol> {
 
 /// Dynamically discover `android::Surface` queue-buffer symbols in `path`.
 ///
-/// Unlike [`resolve_candidates_for_path`], this returns **only** dynamically
-/// discovered symbols without appending fallbacks, and surfaces I/O or ELF
-/// parse errors.
+/// Maps the file read-only (`mmap`) to avoid copying a multi-megabyte shared
+/// library onto the heap. Unlike [`resolve_candidates_for_path`], this returns
+/// **only** dynamically discovered symbols without appending fallbacks, and
+/// surfaces I/O or ELF parse errors.
 ///
 /// # Arguments
 ///
@@ -218,11 +228,70 @@ pub fn resolve_candidates_from_bytes(elf_bytes: &[u8]) -> Vec<ResolvedSymbol> {
 ///
 /// # Errors
 ///
-/// Returns [`ResolveError::Io`] if `path` cannot be read, or
+/// Returns [`ResolveError::Io`] if `path` cannot be opened or mapped, or
 /// [`ResolveError::Elf`] if the file is not a valid ELF binary.
 pub fn discover_symbols_in_path(path: &Path) -> Result<Vec<ResolvedSymbol>, ResolveError> {
-    let bytes = fs::read(path)?;
-    discover_symbols_in_elf(&bytes)
+    let Some(mapped) = MappedFile::open(path)? else {
+        return discover_symbols_in_elf(&[]);
+    };
+    discover_symbols_in_elf(mapped.as_bytes())
+}
+
+/// Read-only `mmap` guard that unmaps automatically on drop.
+///
+/// Android's `libgui.so` is 1.8-4.0 MiB and already resident in the kernel page
+/// cache; mapping it read-only avoids copying the whole binary onto the heap
+/// when only the ELF headers and dynamic symbol tables are inspected.
+struct MappedFile {
+    ptr: NonNull<libc::c_void>,
+    len: usize,
+}
+
+impl MappedFile {
+    fn open(path: &Path) -> io::Result<Option<Self>> {
+        let file = File::open(path)?;
+        let len = usize::try_from(file.metadata()?.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "file exceeds address space")
+        })?;
+        if len == 0 {
+            return Ok(None);
+        }
+
+        // SAFETY: `file` is an open readable fd, `len > 0`, and `MAP_PRIVATE`
+        // + `PROT_READ` creates an isolated read-only mapping owned by `Self`.
+        let addr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if addr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let ptr =
+            NonNull::new(addr).ok_or_else(|| io::Error::other("mmap returned null pointer"))?;
+        Ok(Some(Self { ptr, len }))
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `ptr` is a valid read-only mapping of `len` bytes that stays
+        // live until `Drop::drop` runs.
+        unsafe { slice::from_raw_parts(self.ptr.as_ptr().cast::<u8>(), self.len) }
+    }
+}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.len` came directly from a successful
+        // `libc::mmap` call and are unmapped exactly once here.
+        unsafe {
+            libc::munmap(self.ptr.as_ptr(), self.len);
+        }
+    }
 }
 
 /// Dynamically discover `android::Surface` queue-buffer symbols in `elf_bytes`.
