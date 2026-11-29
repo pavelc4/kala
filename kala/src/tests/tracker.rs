@@ -89,12 +89,10 @@ fn uneven_interleave_surfaces_uniquely_longest_buffer() {
     let mut yields = 0;
     let mut a_events = 0u64;
     for i in 1u64..=24 {
-        let (buffer, is_a) = if i % 2 == 0 {
-            (0x10, true)
-        } else if i % 3 == 0 {
-            (0x11, false)
-        } else {
-            (0x12, false)
+        let (buffer, is_a) = match (i.is_multiple_of(2), i.is_multiple_of(3)) {
+            (true, _) => (0x10, true),
+            (false, true) => (0x11, false),
+            (false, false) => (0x12, false),
         };
         if is_a {
             a_events += 1;
@@ -168,12 +166,10 @@ fn steady_state_is_allocation_free() {
     // every 3rd, C on leftovers, so the active-buffer heuristic has a
     // deterministic winner — no HashMap tie noise.
     let buffer_for = |i: u64| -> (u64, bool) {
-        if i % 2 == 0 {
-            (0x10, true)
-        } else if i % 3 == 0 {
-            (0x11, false)
-        } else {
-            (0x12, false)
+        match (i.is_multiple_of(2), i.is_multiple_of(3)) {
+            (true, _) => (0x10, true),
+            (false, true) => (0x11, false),
+            (false, false) => (0x12, false),
         }
     };
     let mut seen = [false; 3];

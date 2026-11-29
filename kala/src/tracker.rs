@@ -122,14 +122,13 @@ impl BufferTimes {
             .min_by_key(|(_, h)| h.durations.iter().copied().sum::<Duration>())
             .map(|(buffer, _)| *buffer)?;
 
-        if active_buffer == record.buffer {
-            self.per_buffer
-                .get(&record.buffer)?
-                .durations
-                .front()
-                .copied()
-        } else {
-            None
+        if active_buffer != record.buffer {
+            return None;
         }
+        self.per_buffer
+            .get(&record.buffer)?
+            .durations
+            .front()
+            .copied()
     }
 }
