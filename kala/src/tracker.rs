@@ -22,7 +22,7 @@ use crate::wire::FrameRecord;
 
 /// Triple-buffering + one slot of slack, times a sensible upper bound
 /// on FPS so a slow consumer doesn't drop history mid-frame.
-const PER_BUFFER_HISTORY: usize = 144;
+pub(crate) const PER_BUFFER_HISTORY: usize = 144;
 
 pub struct FrameTracker {
     pub probe: QueueBufferProbe,
@@ -33,13 +33,13 @@ pub struct FrameTracker {
 /// heuristic. Kept separate from the probe so the dedup logic is
 /// unit-testable without loading a BPF program.
 #[derive(Default)]
-struct BufferTimes {
-    per_buffer: HashMap<u64, BufferHistory>,
+pub(crate) struct BufferTimes {
+    pub(crate) per_buffer: HashMap<u64, BufferHistory>,
 }
 
-struct BufferHistory {
+pub(crate) struct BufferHistory {
     last_ktime_ns: u64,
-    durations: VecDeque<Duration>,
+    pub(crate) durations: VecDeque<Duration>,
 }
 
 impl FrameTracker {
@@ -85,7 +85,7 @@ impl FrameTracker {
 }
 
 impl BufferTimes {
-    fn record(&mut self, record: FrameRecord) -> Option<Duration> {
+    pub(crate) fn record(&mut self, record: FrameRecord) -> Option<Duration> {
         let history = self
             .per_buffer
             .entry(record.buffer)
@@ -133,6 +133,3 @@ impl BufferTimes {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -1,11 +1,12 @@
-//! Unit tests for the per-buffer dedup heuristic in `tracker/mod.rs`.
+//! Unit tests for the per-buffer dedup heuristic in `tracker.rs`.
 //!
 //! These exercise `BufferTimes::record` directly without loading a
 //! BPF program, so they run on any host machine (`cargo test`).
 
-use super::*;
-use crate::wire::FrameRecord;
 use std::{sync::atomic::Ordering, time::Duration};
+
+use crate::tracker::{BufferTimes, PER_BUFFER_HISTORY};
+use crate::wire::FrameRecord;
 
 /// Allocation counter for the zero-alloc regression test below.
 ///

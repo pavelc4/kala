@@ -59,6 +59,9 @@ mod uprobe;
 
 pub mod wire;
 
+#[cfg(test)]
+mod tests;
+
 pub use error::{ProbeError, Result};
 
 use std::{
