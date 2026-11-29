@@ -67,6 +67,7 @@ pub use error::{ProbeError, Result};
 
 use std::{
     collections::{HashMap, VecDeque},
+    io::ErrorKind,
     os::unix::io::AsRawFd,
     time::{Duration, Instant},
 };
@@ -172,15 +173,23 @@ impl FrameProbe {
         let Some(mut tracker) = self.targets.remove(&pid) else {
             return Ok(false);
         };
+        self.pending.retain(|&queued| queued != pid);
         let fd = tracker.probe.ring().as_raw_fd();
         self.poll.registry().deregister(&mut SourceFd(&fd))?;
         Ok(true)
     }
 
     /// Drains the pending queue, polling the ring buffers only when it
-    /// runs dry. Returns `None` if nothing arrived or there is nothing
-    /// attached yet.
+    /// runs dry. Returns `None` immediately when nothing is attached, or once
+    /// `timeout` elapses without yielding a frame.
     pub fn recv_with_deadline(&mut self, timeout: Duration) -> Option<(Pid, Duration)> {
+        if self.targets.is_empty() && self.pending.is_empty() {
+            return None;
+        }
+        // Compute deadline lazily so burst drains from `pending` skip `clock_gettime`.
+        let mut deadline: Option<Option<Instant>> = None;
+        let mut polled_once = false;
+
         loop {
             if let Some(pid) = self.pending.pop_front() {
                 if let Some(tracker) = self.targets.get_mut(&pid)
@@ -195,13 +204,13 @@ impl FrameProbe {
                 continue;
             }
 
-            self.events.clear();
-            let _ = self.poll.poll(&mut self.events, Some(timeout));
-            if self.events.is_empty() {
+            let dl = *deadline.get_or_insert_with(|| Instant::now().checked_add(timeout));
+            let remaining = remaining_timeout(dl, timeout, polled_once)?;
+            polled_once = true;
+
+            if !self.poll_into_pending(remaining) {
                 return None;
             }
-            self.pending
-                .extend(self.events.iter().filter_map(pid_from_event));
         }
     }
 
@@ -209,6 +218,12 @@ impl FrameProbe {
     /// runs dry. Returns detailed telemetry per frame including execution
     /// latency of the `pump()` call and burst count since last epoll wait.
     pub fn recv_with_stats(&mut self, timeout: Duration) -> Option<FrameEvent> {
+        if self.targets.is_empty() && self.pending.is_empty() {
+            return None;
+        }
+        let mut deadline: Option<Option<Instant>> = None;
+        let mut polled_once = false;
+
         loop {
             if let Some(pid) = self.pending.pop_front() {
                 if let Some(tracker) = self.targets.get_mut(&pid) {
@@ -232,14 +247,30 @@ impl FrameProbe {
                 continue;
             }
 
+            let dl = *deadline.get_or_insert_with(|| Instant::now().checked_add(timeout));
+            let remaining = remaining_timeout(dl, timeout, polled_once)?;
+            polled_once = true;
+
             self.burst_count = 0;
-            self.events.clear();
-            let _ = self.poll.poll(&mut self.events, Some(timeout));
-            if self.events.is_empty() {
+            if !self.poll_into_pending(remaining) {
                 return None;
             }
-            self.pending
-                .extend(self.events.iter().filter_map(pid_from_event));
+        }
+    }
+
+    /// Wait up to `remaining` for epoll readiness and enqueue signaled PIDs.
+    /// Returns `false` if timed out or a non-`EINTR` poll error occurred.
+    fn poll_into_pending(&mut self, remaining: Duration) -> bool {
+        self.events.clear();
+        match self.poll.poll(&mut self.events, Some(remaining)) {
+            Ok(()) if self.events.is_empty() => false,
+            Ok(()) => {
+                self.pending
+                    .extend(self.events.iter().filter_map(pid_from_event));
+                true
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => true,
+            Err(_) => false,
         }
     }
 
@@ -257,6 +288,25 @@ impl FrameProbe {
             .values_mut()
             .next()
             .and_then(FrameTracker::pump)
+    }
+}
+
+/// Compute the remaining wait budget before `deadline`.
+///
+/// Allows a single zero-duration non-blocking poll when the caller explicitly
+/// requested `Duration::ZERO`, and returns `None` once the deadline expires.
+pub(crate) fn remaining_timeout(
+    deadline: Option<Instant>,
+    requested: Duration,
+    polled_once: bool,
+) -> Option<Duration> {
+    match deadline {
+        Some(dl) => match dl.checked_duration_since(Instant::now()) {
+            Some(rem) if !rem.is_zero() => Some(rem),
+            _ if !polled_once && requested.is_zero() => Some(Duration::ZERO),
+            _ => None,
+        },
+        None => (!polled_once).then_some(requested),
     }
 }
 
