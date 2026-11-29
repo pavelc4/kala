@@ -69,8 +69,19 @@ jobs:
           echo "--- eBPF asset:"
           sha256sum ../kala/assets/kala-ebpf.bpf.o
       - run: cargo fmt --all -- --check
-      - run: cargo clippy -p kala-ebpf --all-targets -- -D warnings -W clippy::pedantic
-      - run: cargo test -p kala-ebpf
+      - name: Clippy across feature matrix
+        run: |
+          cargo clippy -p kala-ebpf --all-targets -- -D warnings -W clippy::pedantic
+          cargo clippy -p kala-ebpf --no-default-features --all-targets -- -D warnings -W clippy::pedantic
+          cargo clippy -p kala-ebpf --no-default-features --features log --all-targets -- -D warnings -W clippy::pedantic
+          cargo clippy -p kala-ebpf --all-features --all-targets -- -D warnings -W clippy::pedantic
+      - name: Tests across feature matrix
+        run: |
+          cargo test -p kala-ebpf
+          cargo test -p kala-ebpf --no-default-features
+          cargo test -p kala-ebpf --no-default-features --features log
+          cargo test -p kala-ebpf --all-features
+      - run: cargo doc -p kala-ebpf --no-deps --all-features
       # Packaging sanity: asset + docs + ready for crates.io upload.
       - run: cargo publish -p kala-ebpf --dry-run --allow-dirty
       # Hand the freshly regenerated asset to the Android job (and any
