@@ -1,6 +1,7 @@
 //! Consolidated test suite for `kala-ebpf`.
 
 mod concurrency;
+mod logging;
 mod perf_bench;
 mod resolver;
 mod resolver_dumps;
