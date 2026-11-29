@@ -140,6 +140,19 @@ impl FrameTracker {
         self.pump_counted().0
     }
 
+    /// Number of distinct back-buffer handles currently tracked for this PID.
+    #[must_use]
+    pub fn tracked_buffers(&self) -> usize {
+        self.times.tracked_buffers()
+    }
+
+    /// Currently selected active back-buffer handle, if at least one frame
+    /// delta has been recorded.
+    #[must_use]
+    pub fn active_buffer(&self) -> Option<u64> {
+        self.times.active_buffer()
+    }
+
     fn record(&mut self, record: FrameRecord) -> Option<Duration> {
         self.times.record(record)
     }
@@ -151,6 +164,34 @@ impl BufferTimes {
             pid,
             per_buffer: Vec::with_capacity(MAX_TRACKED_BUFFERS),
         }
+    }
+
+    #[must_use]
+    pub(crate) fn tracked_buffers(&self) -> usize {
+        self.per_buffer.len()
+    }
+
+    #[must_use]
+    pub(crate) fn active_buffer(&self) -> Option<u64> {
+        self.pick_active_buffer().map(|(buf, _)| buf)
+    }
+
+    fn pick_active_buffer(&self) -> Option<(u64, usize)> {
+        // Pick the active buffer: among buffers tied for the longest non-empty
+        // history, the one with the smallest cumulative time is the
+        // currently-presenting back-buffer. (The others belong to
+        // queued-but-not-yet-shown frames.)
+        let max_len = self
+            .per_buffer
+            .iter()
+            .map(|(_, h)| h.durations.len())
+            .max()
+            .filter(|&len| len > 0)?;
+        self.per_buffer
+            .iter()
+            .filter(|(_, h)| h.durations.len() == max_len)
+            .min_by_key(|(_, h)| h.total_duration)
+            .map(|(buffer, _)| (*buffer, max_len))
     }
 
     pub(crate) fn record(&mut self, record: FrameRecord) -> Option<Duration> {
@@ -187,22 +228,7 @@ impl BufferTimes {
         history.durations.push_front(dt);
         history.total_duration = history.total_duration.saturating_add(dt);
 
-        // Pick the active buffer: among buffers tied for the longest
-        // history, the one with the smallest cumulative time is the
-        // currently-presenting back-buffer. (The others belong to
-        // queued-but-not-yet-shown frames.)
-        let max_len = self
-            .per_buffer
-            .iter()
-            .map(|(_, h)| h.durations.len())
-            .max()
-            .unwrap_or(0);
-        let active_buffer = self
-            .per_buffer
-            .iter()
-            .filter(|(_, h)| h.durations.len() == max_len)
-            .min_by_key(|(_, h)| h.total_duration)
-            .map(|(buffer, _)| *buffer)?;
+        let (active_buffer, max_len) = self.pick_active_buffer()?;
 
         if active_buffer != record.buffer {
             if trace_on {

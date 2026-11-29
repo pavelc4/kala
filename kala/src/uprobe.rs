@@ -64,7 +64,7 @@ impl QueueBufferProbe {
         );
         let mut bpf = loader::load()?;
 
-        let attached_symbol = {
+        let (attached_symbol, _) = {
             let program: &mut UProbe = bpf
                 .program_mut(PROGRAM_NAME)
                 .ok_or_else(|| {
@@ -209,7 +209,7 @@ fn attach_first_candidate(
     pid: Pid,
     program: &mut UProbe,
     scope: UProbeScope,
-) -> Result<Cow<'static, str>> {
+) -> Result<(Cow<'static, str>, Option<u64>)> {
     let candidates = resolver::default_candidates();
     let total = candidates.len();
     kala_debug!(
@@ -242,7 +242,7 @@ fn attach_first_candidate(
                     candidate.file_offset(),
                     idx + 1
                 );
-                return Ok(candidate.name_cow());
+                return Ok((candidate.name_cow(), candidate.file_offset()));
             }
             Err(err) => {
                 kala_debug!(
@@ -266,4 +266,124 @@ fn attach_first_candidate(
 fn sum_per_cpu(stats: &PerCpuArray<MapData, u64>, index: u32) -> Result<u64> {
     let values = stats.get(&index, 0)?;
     Ok(values.iter().copied().fold(0u64, u64::wrapping_add))
+}
+
+/// Outcome of the end-to-end preflight probe in [`probe_kernel_and_uprobe_support`].
+pub(crate) struct KernelProbeOutcome {
+    pub kernel_error: Option<String>,
+    pub attach_error: Option<String>,
+    pub attached_symbol: Option<String>,
+    pub attached_offset: Option<u64>,
+}
+
+/// Verify end-to-end runtime eBPF uprobe capability:
+/// 1. Load the embedded BPF object and create `RING_BUF` + `PROBE_STATS`.
+/// 2. Pass `kala_frame_probe` through the kernel BPF verifier (`program.load()`).
+/// 3. Perform a dry-run uprobe attach targeting the current process
+///    (`std::process::id()`) on `/system/lib64/libgui.so`, exercising
+///    `CONFIG_UPROBE_EVENTS`, `perf_event_open`, `SELinux` policy, and symbol
+///    validity without touching any other process.
+/// 4. Immediately unload the program and drop all BPF file descriptors.
+pub(crate) fn probe_kernel_and_uprobe_support() -> KernelProbeOutcome {
+    let mut bpf = match loader::load() {
+        Ok(bpf) => bpf,
+        Err(err) => {
+            return KernelProbeOutcome {
+                kernel_error: Some(err.to_string()),
+                attach_error: None,
+                attached_symbol: None,
+                attached_offset: None,
+            };
+        }
+    };
+
+    if bpf.map(RING_BUF_MAP).is_none() || bpf.map(PROBE_STATS_MAP).is_none() {
+        return KernelProbeOutcome {
+            kernel_error: Some(ProbeError::SymbolNotFound.to_string()),
+            attach_error: None,
+            attached_symbol: None,
+            attached_offset: None,
+        };
+    }
+
+    let raw_pid = std::process::id();
+    let Some(self_pid) = NonZeroU32::new(raw_pid) else {
+        return KernelProbeOutcome {
+            kernel_error: Some(ProbeError::InvalidPid(0).to_string()),
+            attach_error: None,
+            attached_symbol: None,
+            attached_offset: None,
+        };
+    };
+    let self_pid_i32 = Pid::try_from(raw_pid).unwrap_or(1);
+
+    let program: &mut UProbe = match bpf
+        .program_mut(PROGRAM_NAME)
+        .ok_or(ProbeError::SymbolNotFound)
+        .and_then(|p| TryInto::<&mut UProbe>::try_into(p).map_err(ProbeError::from))
+    {
+        Ok(program) => program,
+        Err(err) => {
+            return KernelProbeOutcome {
+                kernel_error: Some(err.to_string()),
+                attach_error: None,
+                attached_symbol: None,
+                attached_offset: None,
+            };
+        }
+    };
+
+    if let Err(err) = program.load() {
+        kala_warn!(
+            target: TARGET,
+            "preflight BPF program load failed ({PROGRAM_NAME}): {err}"
+        );
+        return KernelProbeOutcome {
+            kernel_error: Some(ProbeError::from(err).to_string()),
+            attach_error: None,
+            attached_symbol: None,
+            attached_offset: None,
+        };
+    }
+
+    kala_debug!(
+        target: TARGET,
+        "preflight dry-run uprobe attach on self pid={self_pid_i32}"
+    );
+    let attach_res =
+        attach_first_candidate(self_pid_i32, program, UProbeScope::OneProcess(self_pid));
+
+    // Always unload immediately so preflight leaves zero kernel probes behind.
+    if let Err(err) = program.unload() {
+        kala_warn!(
+            target: TARGET,
+            "preflight failed to unload temporary uprobe {PROGRAM_NAME}: {err}"
+        );
+    } else {
+        kala_debug!(
+            target: TARGET,
+            "preflight unloaded temporary uprobe {PROGRAM_NAME} cleanly"
+        );
+    }
+
+    match attach_res {
+        Ok((symbol, offset)) => KernelProbeOutcome {
+            kernel_error: None,
+            attach_error: None,
+            attached_symbol: Some(symbol.into_owned()),
+            attached_offset: offset,
+        },
+        Err(err) => {
+            kala_warn!(
+                target: TARGET,
+                "preflight dry-run uprobe attach failed on self pid={self_pid_i32}: {err}"
+            );
+            KernelProbeOutcome {
+                kernel_error: None,
+                attach_error: Some(err.to_string()),
+                attached_symbol: None,
+                attached_offset: None,
+            }
+        }
+    }
 }

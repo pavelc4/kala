@@ -73,6 +73,7 @@
 mod error;
 mod loader;
 mod logging;
+mod support;
 mod tracker;
 mod uprobe;
 
@@ -83,12 +84,13 @@ pub mod wire;
 mod tests;
 
 pub use error::{ProbeError, Result};
+pub use support::{SupportReport, check_support};
 pub use wire::KernelStats;
 
 use std::{
     collections::{HashMap, VecDeque},
-    io::ErrorKind,
-    os::unix::io::AsRawFd,
+    io::{self, ErrorKind},
+    os::unix::io::{AsRawFd, RawFd},
     time::{Duration, Instant},
 };
 
@@ -105,6 +107,7 @@ pub type Pid = i32;
 
 /// Telemetry event returned by [`FrameProbe::recv_with_stats`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FrameEvent {
     /// Linux process id that emitted the frame.
     pub pid: Pid,
@@ -116,6 +119,24 @@ pub struct FrameEvent {
     pub ring_records: usize,
     /// Sequence count of frames drained in this epoll burst (1-based).
     pub burst_count: usize,
+}
+
+/// Diagnostic snapshot for a single attached PID returned by
+/// [`FrameProbe::target_info`] and [`FrameProbe::all_target_info`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TargetInfo {
+    /// Linux process id being monitored.
+    pub pid: Pid,
+    /// Mangled `libgui.so` symbol currently attached for this PID.
+    pub attached_symbol: String,
+    /// Number of distinct back-buffer handles currently tracked in userspace.
+    pub tracked_buffers: usize,
+    /// Currently selected active back-buffer handle, if at least one frame
+    /// delta has been recorded.
+    pub active_buffer: Option<u64>,
+    /// Aggregated kernel-side eBPF counters across all CPUs.
+    pub kernel_stats: KernelStats,
 }
 
 const EVENT_CAPACITY: usize = 1024;
@@ -439,10 +460,72 @@ impl FrameProbe {
         }
     }
 
+    /// Non-blocking receive: drain one ready frame without sleeping on epoll.
+    ///
+    /// Intended for external event loops (such as `tokio::io::unix::AsyncFd`
+    /// paired with [`AsRawFd`]) that wait on readiness themselves and then
+    /// drain all buffered frames in a loop.
+    pub fn try_recv(&mut self) -> Option<(Pid, Duration)> {
+        self.recv_with_deadline(Duration::ZERO)
+    }
+
+    /// Non-blocking receive with full [`FrameEvent`] telemetry.
+    pub fn try_recv_with_stats(&mut self) -> Option<FrameEvent> {
+        self.recv_with_stats(Duration::ZERO)
+    }
+
     /// Number of currently attached PIDs.
     #[must_use]
     pub fn attached(&self) -> usize {
         self.targets.len()
+    }
+
+    /// Iterate over all currently attached PIDs without allocating.
+    pub fn attached_pids(&self) -> impl Iterator<Item = Pid> + '_ {
+        self.targets.keys().copied()
+    }
+
+    /// Detach every currently attached PID and return how many were removed.
+    ///
+    /// Guarantees best-effort cleanup across all targets: if epoll
+    /// deregistration fails for one PID, the error is logged and remaining
+    /// PIDs are still detached and unloaded.
+    pub fn detach_all(&mut self) -> usize {
+        let pids: Vec<Pid> = self.targets.keys().copied().collect();
+        let count = pids.len();
+        for pid in pids {
+            let _ = self.detach(pid);
+        }
+        if count > 0 {
+            kala_info!(target: TARGET, "detached all {count} target(s)");
+        }
+        count
+    }
+
+    /// Detach any attached PID whose Linux process no longer exists (`ESRCH`),
+    /// returning the list of pruned PIDs.
+    ///
+    /// Long-running daemons should call this periodically (or when target
+    /// activity stalls) so crashed or LMK-killed apps never leak BPF programs,
+    /// ring-buffer pages, or epoll file descriptors.
+    pub fn prune_dead_pids(&mut self) -> Vec<Pid> {
+        let dead: Vec<Pid> = self
+            .targets
+            .keys()
+            .copied()
+            .filter(|&pid| !is_pid_alive(pid))
+            .collect();
+        for &pid in &dead {
+            let _ = self.detach(pid);
+        }
+        if !dead.is_empty() {
+            kala_info!(
+                target: TARGET,
+                "pruned {} dead pid(s): {dead:?}",
+                dead.len()
+            );
+        }
+        dead
     }
 
     /// Mangled `libgui.so` symbol currently attached for `pid`, if attached.
@@ -468,6 +551,45 @@ impl FrameProbe {
         tracker.probe.kernel_stats().map(Some)
     }
 
+    /// Collect a diagnostic [`TargetInfo`] snapshot for `pid`, if attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProbeError::Map`] if reading the per-CPU `PROBE_STATS` map
+    /// fails.
+    pub fn target_info(&self, pid: Pid) -> Result<Option<TargetInfo>> {
+        let Some(tracker) = self.targets.get(&pid) else {
+            return Ok(None);
+        };
+        Ok(Some(TargetInfo {
+            pid,
+            attached_symbol: tracker.probe.attached_symbol().to_owned(),
+            tracked_buffers: tracker.tracked_buffers(),
+            active_buffer: tracker.active_buffer(),
+            kernel_stats: tracker.probe.kernel_stats()?,
+        }))
+    }
+
+    /// Collect [`TargetInfo`] snapshots for all currently attached PIDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProbeError::Map`] if reading any target's `PROBE_STATS` map
+    /// fails.
+    pub fn all_target_info(&self) -> Result<Vec<TargetInfo>> {
+        let mut out = Vec::with_capacity(self.targets.len());
+        for (&pid, tracker) in &self.targets {
+            out.push(TargetInfo {
+                pid,
+                attached_symbol: tracker.probe.attached_symbol().to_owned(),
+                tracked_buffers: tracker.tracked_buffers(),
+                active_buffer: tracker.active_buffer(),
+                kernel_stats: tracker.probe.kernel_stats()?,
+            });
+        }
+        Ok(out)
+    }
+
     /// Drain one queued record from the first attached tracker without
     /// waiting for epoll. Bench/tests use this to attribute costs to
     /// the ring-read path alone.
@@ -484,6 +606,31 @@ impl FrameProbe {
         );
         result
     }
+}
+
+impl AsRawFd for FrameProbe {
+    /// Expose the underlying epoll file descriptor so [`FrameProbe`] can be
+    /// integrated with external event loops (e.g. `tokio::io::unix::AsyncFd`).
+    fn as_raw_fd(&self) -> RawFd {
+        self.poll.as_raw_fd()
+    }
+}
+
+/// Check whether a Linux PID still exists using `kill(pid, 0)`.
+///
+/// Returns `true` when `kill` succeeds or fails with `EPERM` (process exists
+/// under another UID), and `false` on `ESRCH` or non-positive PIDs.
+pub(crate) fn is_pid_alive(pid: Pid) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` performs existence/permission checking without
+    // delivering any signal.
+    let rc = unsafe { libc::kill(pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 /// Compute the remaining wait budget before `deadline`.
