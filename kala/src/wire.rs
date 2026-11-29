@@ -7,6 +7,43 @@
 
 use std::ptr;
 
+/// Map name of the kernel-side ring buffer carrying [`FrameRecord`] entries.
+pub const RING_BUF_MAP: &str = "RING_BUF";
+
+/// Map name of the kernel-side `PerCpuArray<u64>` carrying [`KernelStats`] counters.
+pub const PROBE_STATS_MAP: &str = "PROBE_STATS";
+
+/// `PROBE_STATS` index counting records successfully submitted to `RING_BUF`.
+pub const STAT_SUBMITTED: u32 = 0;
+
+/// `PROBE_STATS` index counting records dropped because `RING_BUF` was full.
+pub const STAT_RING_DROPS: u32 = 1;
+
+/// `PROBE_STATS` index counting uprobe calls where reading `ctx.arg(1)` failed.
+pub const STAT_ARG_READ_FAILS: u32 = 2;
+
+/// Kernel-side telemetry counters summed across all CPUs for an attached PID.
+///
+/// Backed by a lock-free `PerCpuArray<u64>` inside the eBPF program, so
+/// incrementing counters on the uprobe hot path incurs zero atomic contention.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelStats {
+    /// Total [`FrameRecord`] entries submitted to the ring buffer.
+    pub submitted: u64,
+    /// Records dropped because the ring buffer was full (`RING_BUF.reserve` failed).
+    pub ring_drops: u64,
+    /// Uprobe invocations where reading `ctx.arg(1)` (buffer pointer) failed.
+    pub arg_read_fails: u64,
+}
+
+impl KernelStats {
+    /// Returns `true` if any kernel-side drop or register-read failure occurred.
+    #[must_use]
+    pub const fn has_anomalies(&self) -> bool {
+        self.ring_drops > 0 || self.arg_read_fails > 0
+    }
+}
+
 /// One ring-buffer record emitted by the BPF program on every
 /// `Surface::queueBuffer` call.
 #[repr(C)]

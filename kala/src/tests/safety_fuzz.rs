@@ -169,6 +169,10 @@ fn embedded_bpf_object_is_valid_and_panic_free() {
         symbol_names.contains(&"RING_BUF"),
         "BPF object must define `RING_BUF` map"
     );
+    assert!(
+        symbol_names.contains(&"PROBE_STATS"),
+        "BPF object must define `PROBE_STATS` map"
+    );
 
     // Ensure LLVM eliminated every panic/abort path so the kernel BPF verifier
     // never encounters an unbounded back-edge from `#[panic_handler]`.
