@@ -97,7 +97,7 @@ fn main() {
         }
 
         // Summary every 1200 frames
-        if total_frames > 0 && total_frames % 1200 == 0 {
+        if total_frames > 0 && total_frames.is_multiple_of(1200) {
             let total_janks = mild_janks + moderate_janks + severe_stalls;
             let jank_rate = (total_janks as f64 / total_frames as f64) * 100.0;
             println!("checkpoint: {total_frames} frames, {total_janks} janks ({jank_rate:.2}%)\n");

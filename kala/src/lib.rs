@@ -183,13 +183,13 @@ impl FrameProbe {
     pub fn recv_with_deadline(&mut self, timeout: Duration) -> Option<(Pid, Duration)> {
         loop {
             if let Some(pid) = self.pending.pop_front() {
-                if let Some(tracker) = self.targets.get_mut(&pid) {
-                    if let Some(duration) = tracker.pump() {
-                        // Re-queue so remaining records in this ring buffer get pumped
-                        // on subsequent calls without waiting on edge-triggered epoll.
-                        self.pending.push_back(pid);
-                        return Some((pid, duration));
-                    }
+                if let Some(tracker) = self.targets.get_mut(&pid)
+                    && let Some(duration) = tracker.pump()
+                {
+                    // Re-queue so remaining records in this ring buffer get pumped
+                    // on subsequent calls without waiting on edge-triggered epoll.
+                    self.pending.push_back(pid);
+                    return Some((pid, duration));
                 }
                 // When tracker.pump() returns None, this PID's ring buffer is completely drained.
                 continue;

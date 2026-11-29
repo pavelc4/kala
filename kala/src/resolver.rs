@@ -13,7 +13,7 @@
 
 use std::{borrow::Cow, fs, io, path::Path, sync::OnceLock};
 
-use object::{Object, ObjectSymbol, SymbolKind};
+use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
 use thiserror::Error;
 
 /// Default path to Android's 64-bit `libgui.so` shared library.
@@ -101,6 +101,7 @@ pub struct ResolvedSymbol {
     source: ResolutionSource,
     tier: SymbolTier,
     address: Option<u64>,
+    file_offset: Option<u64>,
 }
 
 impl ResolvedSymbol {
@@ -126,6 +127,15 @@ impl ResolvedSymbol {
     #[must_use]
     pub fn address(&self) -> Option<u64> {
         self.address
+    }
+
+    /// File offset in the ELF binary for direct uprobe attachment, if available.
+    ///
+    /// Passing this offset to Aya's `UProbeAttachLocation::AbsoluteOffset`
+    /// avoids re-reading and re-parsing `libgui.so` on every `attach(pid)`.
+    #[must_use]
+    pub fn file_offset(&self) -> Option<u64> {
+        self.file_offset
     }
 }
 
@@ -245,6 +255,13 @@ pub fn discover_symbols_in_elf(elf_bytes: &[u8]) -> Result<Vec<ResolvedSymbol>, 
             continue;
         };
         if let Some((tier, sub_rank)) = classify_symbol(name) {
+            let file_offset = sym.section_index().and_then(|idx| {
+                let section = file.section_by_index(idx).ok()?;
+                let (section_offset, _) = section.file_range()?;
+                sym.address()
+                    .checked_sub(section.address())?
+                    .checked_add(section_offset)
+            });
             ranked.push((
                 tier,
                 sub_rank,
@@ -253,6 +270,7 @@ pub fn discover_symbols_in_elf(elf_bytes: &[u8]) -> Result<Vec<ResolvedSymbol>, 
                     source: ResolutionSource::Dynamic,
                     tier,
                     address: Some(sym.address()),
+                    file_offset,
                 },
             ));
         }
@@ -278,10 +296,15 @@ fn append_fallbacks(resolved: &mut Vec<ResolvedSymbol>) {
                 source: ResolutionSource::Fallback,
                 tier: SymbolTier::HardcodedFallback,
                 address: None,
+                file_offset: None,
             });
         }
     }
 }
+
+/// Compiler clone suffixes whose calling convention may drop or reorder
+/// register arguments, making `ctx.arg(1)` unreliable for uprobe attachment.
+const CLONE_SUFFIXES: &[&str] = &[".part.", ".isra.", ".constprop.", ".cold"];
 
 /// Classify a mangled symbol name into a [`SymbolTier`] and secondary rank.
 ///
@@ -289,59 +312,41 @@ fn append_fallbacks(resolved: &mut Vec<ResolvedSymbol>) {
 /// (`queueBuffers`), internal locked helpers, and compiler clones whose
 /// calling convention may drop or reorder register arguments.
 pub(crate) fn classify_symbol(symbol: &str) -> Option<(SymbolTier, u8)> {
-    // Reject compiler-generated clones that can alter argument registers.
-    if symbol.contains(".part.")
-        || symbol.contains(".isra.")
-        || symbol.contains(".constprop.")
-        || symbol.contains(".cold")
-    {
+    if CLONE_SUFFIXES.iter().any(|suffix| symbol.contains(suffix)) {
         return None;
     }
 
-    let (method, params) = parse_android_surface_method(symbol)?;
-    if method.contains("DEPRECATED") {
-        return None;
-    }
-
-    match method {
-        "hook_queueBuffer" => {
-            if params.starts_with("P13ANativeWindowP19ANativeWindowBuffer") {
-                Some((SymbolTier::HookQueueBuffer, 0))
-            } else {
-                Some((SymbolTier::HookQueueBufferGeneric, 0))
-            }
+    match parse_android_surface_method(symbol)? {
+        (method, _) if method.contains("DEPRECATED") => None,
+        ("hook_queueBuffer", params)
+            if params.starts_with("P13ANativeWindowP19ANativeWindowBuffer") =>
+        {
+            Some((SymbolTier::HookQueueBuffer, 0))
         }
-        "queueBuffer" => {
-            if params.starts_with("P19ANativeWindowBuffer") {
-                Some((SymbolTier::QueueBufferRaw, 0))
-            } else if params.contains("13GraphicBuffer") {
-                // Prefer `(const sp<GraphicBuffer>&, const sp<Fence>&, ...)`
-                // because `hook_queueBuffer` delegates directly to it.
-                let sub_rank = if params.contains("5Fence") {
-                    0
-                } else if params.starts_with("ONS_2sp") {
-                    1
-                } else {
-                    2
-                };
-                Some((SymbolTier::QueueBufferGraphicBuffer, sub_rank))
-            } else {
-                Some((SymbolTier::QueueBufferOther, 0))
-            }
+        ("hook_queueBuffer", _) => Some((SymbolTier::HookQueueBufferGeneric, 0)),
+        ("queueBuffer", params) if params.starts_with("P19ANativeWindowBuffer") => {
+            Some((SymbolTier::QueueBufferRaw, 0))
         }
-        "queueBufferImpl" => {
-            if params.contains("13GraphicBuffer") || params.contains("19ANativeWindowBuffer") {
-                Some((SymbolTier::QueueBufferImpl, 0))
-            } else {
-                None
-            }
+        ("queueBuffer", params) if params.contains("13GraphicBuffer") => {
+            // Prefer `(const sp<GraphicBuffer>&, const sp<Fence>&, ...)`
+            // because `hook_queueBuffer` delegates directly to it.
+            let sub_rank = match params {
+                p if p.contains("5Fence") => 0,
+                p if p.starts_with("ONS_2sp") => 1,
+                _ => 2,
+            };
+            Some((SymbolTier::QueueBufferGraphicBuffer, sub_rank))
         }
-        "queueBufferInternal" => {
-            if params.starts_with("P13ANativeWindowP19ANativeWindowBuffer") {
-                Some((SymbolTier::QueueBufferInternal, 0))
-            } else {
-                None
-            }
+        ("queueBuffer", _) => Some((SymbolTier::QueueBufferOther, 0)),
+        ("queueBufferImpl", params)
+            if params.contains("13GraphicBuffer") || params.contains("19ANativeWindowBuffer") =>
+        {
+            Some((SymbolTier::QueueBufferImpl, 0))
+        }
+        ("queueBufferInternal", params)
+            if params.starts_with("P13ANativeWindowP19ANativeWindowBuffer") =>
+        {
+            Some((SymbolTier::QueueBufferInternal, 0))
         }
         _ => None,
     }
@@ -361,26 +366,26 @@ pub(crate) fn parse_android_surface_method(symbol: &str) -> Option<(&str, &str)>
     let mut count = 0usize;
 
     while let Some(&first) = rest.as_bytes().first() {
-        if first == b'E' {
-            let params = &rest[1..];
-            return match &segments[..count] {
-                ["android", "Surface", method] => Some((method, params)),
-                ["android", ns, "Surface", method] if *ns == "gui" || ns.starts_with("__") => {
-                    Some((method, params))
-                }
-                _ => None,
-            };
-        }
-
-        if !first.is_ascii_digit() || count >= segments.len() {
+        match first {
+            b'E' => {
+                let params = &rest[1..];
+                return match &segments[..count] {
+                    ["android", "Surface", method] => Some((method, params)),
+                    ["android", ns, "Surface", method] if *ns == "gui" || ns.starts_with("__") => {
+                        Some((method, params))
+                    }
+                    _ => None,
+                };
+            }
+            b'0'..=b'9' if count < segments.len() => {
+                let (ident, after_ident) = take_itanium_ident(rest)?;
+                rest = skip_abi_tags(after_ident)?;
+                segments[count] = ident;
+                count += 1;
+            }
             // Stop on templates (`I`), local names (`L`), std substitutions, or deeper scopes.
-            return None;
+            _ => return None,
         }
-
-        let (ident, after_ident) = take_itanium_ident(rest)?;
-        rest = skip_abi_tags(after_ident)?;
-        segments[count] = ident;
-        count += 1;
     }
 
     None
@@ -389,15 +394,8 @@ pub(crate) fn parse_android_surface_method(symbol: &str) -> Option<(&str, &str)>
 /// Consume a `<decimal_len><ident>` Itanium ABI source-name component.
 fn take_itanium_ident(input: &str) -> Option<(&str, &str)> {
     let digits_end = input.as_bytes().iter().position(|b| !b.is_ascii_digit())?;
-    if digits_end == 0 {
-        return None;
-    }
-    let len: usize = input[..digits_end].parse().ok()?;
-    let after_len = &input[digits_end..];
-    if len == 0 || after_len.len() < len || !after_len.is_char_boundary(len) {
-        return None;
-    }
-    Some((&after_len[..len], &after_len[len..]))
+    let len: usize = input[..digits_end].parse().ok().filter(|&n| n > 0)?;
+    input[digits_end..].split_at_checked(len)
 }
 
 /// Skip zero or more Itanium C++ ABI tags (`B<len><tag>`) attached to an identifier.

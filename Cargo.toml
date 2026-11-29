@@ -21,4 +21,4 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/pavelc4/kala"
 authors = ["Pavelc4 <pavelc4@users.noreply.github.com>"]
-rust-version = "1.85"
+rust-version = "1.98"

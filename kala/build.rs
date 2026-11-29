@@ -31,14 +31,12 @@ fn main() {
         println!("cargo:rerun-if-changed={path}");
     }
 
-    if rebuild {
-        if let Err(e) = rebuild_asset(&manifest_dir, &asset) {
-            eprintln!("\nerror: failed to build the eBPF object: {e}");
-            eprintln!("Install bpf-linker with: cargo install bpf-linker, and a nightly");
-            eprintln!("toolchain (or set KALA_REBUILD_BPF off and use a checkout whose");
-            eprintln!("published artifact exists).\n");
-            std::process::exit(1);
-        }
+    if rebuild && let Err(e) = rebuild_asset(&manifest_dir, &asset) {
+        eprintln!("\nerror: failed to build the eBPF object: {e}");
+        eprintln!("Install bpf-linker with: cargo install bpf-linker, and a nightly");
+        eprintln!("toolchain (or set KALA_REBUILD_BPF off and use a checkout whose");
+        eprintln!("published artifact exists).\n");
+        std::process::exit(1);
     }
     println!("cargo:rerun-if-changed={}", asset.display());
     println!("cargo:rerun-if-changed={}", asset.display());

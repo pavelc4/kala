@@ -49,6 +49,7 @@ fn resolves_all_valid_android_libgui_dumps() {
                 let top = &dynamic[0];
                 assert_eq!(top.source(), ResolutionSource::Dynamic);
                 assert!(top.address().is_some());
+                assert!(top.file_offset().is_some());
                 assert!(
                     top.tier() <= SymbolTier::QueueBufferOther,
                     "unexpected top tier {:?} for {filename}",

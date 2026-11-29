@@ -185,11 +185,11 @@ fn discovers_and_ranks_symbols_from_synthetic_elf() {
     // Assert
     let dynamic_names: Vec<&str> = dynamic.iter().map(ResolvedSymbol::name).collect();
     assert_eq!(dynamic_names, vec![hook, future_a18, internal]);
-    assert!(
-        dynamic
-            .iter()
-            .all(|s| s.source() == ResolutionSource::Dynamic && s.address().is_some())
-    );
+    assert!(dynamic.iter().all(|s| {
+        s.source() == ResolutionSource::Dynamic
+            && s.address().is_some()
+            && s.file_offset().is_some()
+    }));
 
     assert_eq!(with_fallback[0].name(), hook);
     assert_eq!(with_fallback[0].source(), ResolutionSource::Dynamic);

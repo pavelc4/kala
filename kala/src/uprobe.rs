@@ -3,10 +3,15 @@
 //! Owns one [`aya::Ebpf`] instance and the uprobe program inside it.
 //! On drop the program is automatically unloaded.
 
+use std::num::NonZeroU32;
+
 use aya::{
     Ebpf,
     maps::{MapData, RingBuf},
-    programs::UProbe,
+    programs::{
+        UProbe,
+        uprobe::{UProbeAttachLocation, UProbeScope},
+    },
 };
 
 use crate::error::{ProbeError, Result};
@@ -32,6 +37,12 @@ impl QueueBufferProbe {
     /// automatically falls back to [`resolver::FALLBACK_QUEUE_BUFFER_SYMBOLS`]
     /// if discovery fails or no dynamically discovered symbol can be attached.
     pub fn attach(pid: i32) -> Result<Self> {
+        let target_pid = u32::try_from(pid)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .ok_or(ProbeError::InvalidPid(pid))?;
+        let scope = UProbeScope::OneProcess(target_pid);
+
         let mut bpf = loader::load()?;
 
         {
@@ -40,21 +51,7 @@ impl QueueBufferProbe {
                 .ok_or(ProbeError::SymbolNotFound)?
                 .try_into()?;
             program.load()?;
-
-            let mut attached = false;
-            let mut last_err: Option<ProbeError> = None;
-            for candidate in resolver::default_candidates() {
-                match program.attach(Some(candidate.name()), 0, DEFAULT_LIBGUI_PATH, Some(pid)) {
-                    Ok(_) => {
-                        attached = true;
-                        break;
-                    }
-                    Err(e) => last_err = Some(ProbeError::from(e)),
-                }
-            }
-            if !attached {
-                return Err(last_err.unwrap_or(ProbeError::SymbolNotFound));
-            }
+            attach_first_candidate(program, scope)?;
         }
 
         let ring = RingBuf::try_from(bpf.take_map("RING_BUF").ok_or(ProbeError::SymbolNotFound)?)?;
@@ -78,4 +75,19 @@ impl Drop for QueueBufferProbe {
             let _ = program.unload();
         }
     }
+}
+
+fn attach_first_candidate(program: &mut UProbe, scope: UProbeScope) -> Result<()> {
+    let mut last_err = ProbeError::SymbolNotFound;
+    for candidate in resolver::default_candidates() {
+        let location = candidate.file_offset().map_or_else(
+            || UProbeAttachLocation::Symbol(candidate.name()),
+            UProbeAttachLocation::AbsoluteOffset,
+        );
+        match program.attach([location], DEFAULT_LIBGUI_PATH, scope) {
+            Ok(_) => return Ok(()),
+            Err(e) => last_err = ProbeError::from(e),
+        }
+    }
+    Err(last_err)
 }

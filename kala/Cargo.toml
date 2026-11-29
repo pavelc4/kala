@@ -24,14 +24,14 @@ include = [
 ]
 
 [dependencies]
-aya = "0.13.1"
+aya = "0.16.0"
 libc = "0.2.191"
-mio = { version = "1.2.4", features = ["os-ext"] }
-object = { version = "0.36.7", default-features = false, features = ["read_core", "elf", "std"] }
+mio = { version = "1.2.5", features = ["os-ext"] }
+object = { version = "0.41.0", default-features = false, features = ["read_core", "elf", "std"] }
 thiserror = "2.0.21"
 
 [dev-dependencies]
-object = { version = "0.36.7", default-features = false, features = ["write_std", "elf"] }
+object = { version = "0.41.0", default-features = false, features = ["write_std", "elf"] }
 
 [[example]]
 name = "basic"
