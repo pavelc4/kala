@@ -3,27 +3,24 @@
 //! These exercise `BufferTimes::record` directly without loading a
 //! BPF program, so they run on any host machine (`cargo test`).
 
-use std::{sync::atomic::Ordering, time::Duration};
+use std::time::Duration;
 
-use crate::tracker::{BufferTimes, PER_BUFFER_HISTORY};
+use crate::tracker::{BufferTimes, MAX_TRACKED_BUFFERS, PER_BUFFER_HISTORY};
 use crate::wire::FrameRecord;
 
-/// Allocation counter for the zero-alloc regression test below.
+/// Allocation counter for the zero-alloc regression tests below.
 ///
-/// Thread-aware: counts allocations only for the test thread that
-/// opts in via `mark_tracked`, so other tests running in parallel on
-/// their own threads can't pollute the measurement window.
+/// Strictly thread-local: each test thread tracks only its own allocations,
+/// so parallel tests cannot pollute each other's measurement windows.
 mod alloc_count {
     use std::{
         alloc::{GlobalAlloc, Layout, System},
         cell::Cell,
-        sync::atomic::{AtomicU64, Ordering},
     };
-
-    pub static ALLOCS: AtomicU64 = AtomicU64::new(0);
 
     thread_local! {
         static TRACKED: Cell<bool> = const { Cell::new(false) };
+        static ALLOCS: Cell<u64> = const { Cell::new(0) };
     }
 
     /// Opt the *current thread* into the counting window.
@@ -31,14 +28,21 @@ mod alloc_count {
         TRACKED.with(|c| c.set(true));
     }
 
+    /// Return the number of allocations observed on the *current thread*.
+    pub fn current() -> u64 {
+        ALLOCS.with(Cell::get)
+    }
+
     pub struct Counting;
 
     // SAFETY: forwards to `System`, which is already thread-safe.
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            if TRACKED.with(Cell::get) {
-                ALLOCS.fetch_add(1, Ordering::Relaxed);
-            }
+            let _ = TRACKED.try_with(|tracked| {
+                if tracked.get() {
+                    let _ = ALLOCS.try_with(|count| count.set(count.get() + 1));
+                }
+            });
             // SAFETY: callers of `alloc` obey the `GlobalAlloc` contract.
             unsafe { System.alloc(layout) }
         }
@@ -194,11 +198,11 @@ fn steady_state_is_allocation_free() {
         check(&mut t, i);
     }
 
-    let before = alloc_count::ALLOCS.load(Ordering::Relaxed);
+    let before = alloc_count::current();
     for i in 13u64..1_000 {
         check(&mut t, i);
     }
-    let after = alloc_count::ALLOCS.load(Ordering::Relaxed);
+    let after = alloc_count::current();
     assert_eq!(after - before, 0, "steady-state frame ingestion allocated");
 }
 
@@ -466,10 +470,97 @@ fn heavy_churn_memory_bound() {
     }
 
     // Verify per-buffer queue does not exceed PER_BUFFER_HISTORY cap
-    for history in t.per_buffer.values() {
+    for (_, history) in &t.per_buffer {
         assert!(
             history.durations.len() <= PER_BUFFER_HISTORY,
             "history queue must strictly obey PER_BUFFER_HISTORY cap"
         );
     }
+}
+
+// Long-running Android gaming / UI sessions recreate surfaces and swapchains
+// continuously, producing thousands of distinct buffer pointers. Verify that
+// `per_buffer` evicts stalest handles at `MAX_TRACKED_BUFFERS`, keeps
+// tracking the active swapchain accurately, and never leaks memory.
+#[test]
+fn buffer_handle_churn_evicts_stale_entries_and_bounds_memory() {
+    let mut t = BufferTimes::default();
+    let frame_ns: u64 = 8_333_333; // 120 Hz
+    let mut ts = 1_000_000u64;
+
+    // Simulate 5,000 unique buffer handles cycling through (e.g., hundreds of
+    // Activity transitions / Vulkan swapchain recreations).
+    for handle in 1u64..=5_000 {
+        ts += frame_ns;
+        let _ = t.record(FrameRecord {
+            ktime_ns: ts,
+            buffer: handle,
+        });
+        assert!(
+            t.per_buffer.len() <= MAX_TRACKED_BUFFERS,
+            "per_buffer grew to {}, exceeding cap {MAX_TRACKED_BUFFERS}",
+            t.per_buffer.len()
+        );
+    }
+
+    assert_eq!(t.per_buffer.len(), MAX_TRACKED_BUFFERS);
+
+    // After churn settles onto a fresh 3-buffer swapchain, active tracking must
+    // still recover cleanly and surface steady 120 Hz deltas.
+    let active_handles = [0xA001_u64, 0xA002, 0xA003];
+    let mut yielded = 0usize;
+    for i in 0u64..30 {
+        ts += frame_ns;
+        let buf = active_handles[usize::try_from(i % 3).expect("modulo 3 fits usize")];
+        if let Some(ft) = t.record(FrameRecord {
+            ktime_ns: ts,
+            buffer: buf,
+        }) {
+            yielded += 1;
+            assert_eq!(ft, Duration::from_nanos(3 * frame_ns));
+        }
+    }
+    assert!(
+        yielded > 0,
+        "tracker must recover and yield frametimes after heavy handle churn"
+    );
+    assert!(t.per_buffer.len() <= MAX_TRACKED_BUFFERS);
+}
+
+// Once `per_buffer` reaches `MAX_TRACKED_BUFFERS`, recycling evicted entries
+// must reuse existing `VecDeque` buffers with zero additional heap allocations.
+#[test]
+fn buffer_handle_churn_recycles_allocations_after_cap() {
+    alloc_count::mark_tracked();
+    let mut t = BufferTimes::default();
+    let frame_ns: u64 = 8_333_333;
+    let mut ts = 1_000u64;
+
+    // Warm up to the exact capacity cap (plus one extra cycle so HashMap
+    // table buckets are already allocated for MAX_TRACKED_BUFFERS entries).
+    for handle in 1u64..=(MAX_TRACKED_BUFFERS as u64 + 8) {
+        ts += frame_ns;
+        let _ = t.record(FrameRecord {
+            ktime_ns: ts,
+            buffer: handle,
+        });
+    }
+
+    let before = alloc_count::current();
+    for handle in 10_000u64..12_000 {
+        ts += frame_ns;
+        let _ = t.record(FrameRecord {
+            ktime_ns: ts,
+            buffer: handle,
+        });
+    }
+    let after = alloc_count::current();
+
+    assert_eq!(
+        after - before,
+        0,
+        "evicting and recycling buffer histories performed {} unexpected heap allocations",
+        after - before
+    );
+    assert_eq!(t.per_buffer.len(), MAX_TRACKED_BUFFERS);
 }
