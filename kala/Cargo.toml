@@ -23,12 +23,24 @@ include = [
     "assets/*.bpf.o",
 ]
 
+[features]
+default = ["tracing"]
+# Emit structured events via `tracing` (zero-alloc when filtered out or paired
+# with a stack-buffered subscriber such as auriya's DmesgLayer).
+tracing = ["dep:tracing"]
+# Emit records via the standard `log` facade for consumers using env_logger,
+# android_logger, etc. When both `tracing` and `log` are enabled via feature
+# unification, `tracing` takes precedence to avoid duplicate output.
+log = ["dep:log"]
+
 [dependencies]
 aya = "0.16.0"
 libc = "0.2.191"
+log = { version = "0.4.29", optional = true }
 mio = { version = "1.2.5", features = ["os-ext"] }
 object = { version = "0.41.0", default-features = false, features = ["read_core", "elf", "std"] }
 thiserror = "2.0.21"
+tracing = { version = "0.1.44", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 object = { version = "0.41.0", default-features = false, features = ["write_std", "elf"] }

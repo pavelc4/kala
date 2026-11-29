@@ -14,8 +14,14 @@
 
 use std::{collections::VecDeque, time::Duration};
 
-use crate::uprobe::QueueBufferProbe;
-use crate::wire::FrameRecord;
+use crate::{
+    Pid,
+    logging::{kala_debug, kala_debug_enabled, kala_trace, kala_trace_enabled, kala_warn},
+    uprobe::QueueBufferProbe,
+    wire::FrameRecord,
+};
+
+const TARGET: &str = "kala_ebpf::tracker";
 
 /// Triple-buffering + one slot of slack, times a sensible upper bound
 /// on FPS so a slow consumer doesn't drop history mid-frame.
@@ -48,14 +54,13 @@ pub struct FrameTracker {
 /// evicting the stalest slot overwrites it in place with zero tombstones and
 /// zero heap allocations under sustained swapchain churn.
 pub(crate) struct BufferTimes {
+    pid: Pid,
     pub(crate) per_buffer: Vec<(u64, BufferHistory)>,
 }
 
 impl Default for BufferTimes {
     fn default() -> Self {
-        Self {
-            per_buffer: Vec::with_capacity(MAX_TRACKED_BUFFERS),
-        }
+        Self::with_pid(0)
     }
 }
 
@@ -66,10 +71,10 @@ pub(crate) struct BufferHistory {
 }
 
 impl FrameTracker {
-    pub fn new(probe: QueueBufferProbe) -> Self {
+    pub fn new(pid: Pid, probe: QueueBufferProbe) -> Self {
         Self {
             probe,
-            times: BufferTimes::default(),
+            times: BufferTimes::with_pid(pid),
         }
     }
 
@@ -82,10 +87,24 @@ impl FrameTracker {
         while count < MAX_PUMP_RECORDS_PER_CALL {
             let record = {
                 let Some(item) = self.probe.ring().next() else {
+                    if count > 0 {
+                        kala_trace!(
+                            target: TARGET,
+                            "pid={} ring drained after {count} non-yielding record(s)",
+                            self.times.pid
+                        );
+                    }
                     return (None, count);
                 };
                 count += 1;
                 if item.len() < size_of::<FrameRecord>() {
+                    kala_warn!(
+                        target: TARGET,
+                        "pid={} dropping truncated ring record (actual={} bytes, expected={} bytes)",
+                        self.times.pid,
+                        item.len(),
+                        size_of::<FrameRecord>()
+                    );
                     continue;
                 }
                 // SAFETY: length checked above.
@@ -94,6 +113,23 @@ impl FrameTracker {
             if let Some(duration) = self.record(record) {
                 return (Some(duration), count);
             }
+        }
+        // Only query the kernel counter map on this cold saturation path so
+        // steady-state pumping never pays an extra BPF map syscall.
+        match self.probe.kernel_stats() {
+            Ok(stats) => kala_warn!(
+                target: TARGET,
+                "pid={} hit MAX_PUMP_RECORDS_PER_CALL ({MAX_PUMP_RECORDS_PER_CALL}) without yielding a frame (submitted={}, ring_drops={}, arg_read_fails={})",
+                self.times.pid,
+                stats.submitted,
+                stats.ring_drops,
+                stats.arg_read_fails
+            ),
+            Err(err) => kala_warn!(
+                target: TARGET,
+                "pid={} hit MAX_PUMP_RECORDS_PER_CALL ({MAX_PUMP_RECORDS_PER_CALL}) without yielding a frame (kernel_stats_err={err})",
+                self.times.pid
+            ),
         }
         (None, count)
     }
@@ -110,49 +146,42 @@ impl FrameTracker {
 }
 
 impl BufferTimes {
+    pub(crate) fn with_pid(pid: Pid) -> Self {
+        Self {
+            pid,
+            per_buffer: Vec::with_capacity(MAX_TRACKED_BUFFERS),
+        }
+    }
+
     pub(crate) fn record(&mut self, record: FrameRecord) -> Option<Duration> {
         let Some(pos) = self
             .per_buffer
             .iter()
             .position(|(buf, _)| *buf == record.buffer)
         else {
-            // Unseen buffer handle: insert if below cap, otherwise recycle the
-            // stalest slot in place (reusing its `VecDeque` allocation).
-            if self.per_buffer.len() >= MAX_TRACKED_BUFFERS {
-                if let Some(slot) = self
-                    .per_buffer
-                    .iter_mut()
-                    .min_by_key(|(_, h)| h.last_ktime_ns)
-                {
-                    slot.0 = record.buffer;
-                    slot.1.last_ktime_ns = record.ktime_ns;
-                    slot.1.durations.clear();
-                    slot.1.total_duration = Duration::ZERO;
-                }
-            } else {
-                self.per_buffer.push((
-                    record.buffer,
-                    BufferHistory {
-                        last_ktime_ns: record.ktime_ns,
-                        durations: VecDeque::with_capacity(PER_BUFFER_HISTORY),
-                        total_duration: Duration::ZERO,
-                    },
-                ));
-            }
+            self.insert_or_evict(record);
             // First observation for this buffer — no delta yet.
             return None;
         };
 
+        let trace_on = kala_trace_enabled!(target: TARGET);
         let history = &mut self.per_buffer[pos].1;
-        let dt_ns = record.ktime_ns.saturating_sub(history.last_ktime_ns);
+        let prev_ktime_ns = history.last_ktime_ns;
+        let dt_ns = record.ktime_ns.saturating_sub(prev_ktime_ns);
         history.last_ktime_ns = record.ktime_ns;
         if dt_ns == 0 {
+            if trace_on {
+                log_zero_delta(self.pid, record.buffer, record.ktime_ns, prev_ktime_ns);
+            }
             return None;
         }
         if history.durations.len() >= PER_BUFFER_HISTORY
             && let Some(evicted) = history.durations.pop_back()
         {
             history.total_duration = history.total_duration.saturating_sub(evicted);
+            if trace_on {
+                log_window_rollover(self.pid, record.buffer, evicted.as_nanos(), dt_ns);
+            }
         }
         let dt = Duration::from_nanos(dt_ns);
         history.durations.push_front(dt);
@@ -176,8 +205,156 @@ impl BufferTimes {
             .map(|(buffer, _)| *buffer)?;
 
         if active_buffer != record.buffer {
+            if trace_on {
+                log_suppressed(
+                    self.pid,
+                    record.buffer,
+                    dt_ns,
+                    active_buffer,
+                    max_len,
+                    self.per_buffer.len(),
+                );
+            }
             return None;
         }
-        self.per_buffer[pos].1.durations.front().copied()
+
+        let current = &self.per_buffer[pos].1;
+        if trace_on {
+            log_yielded(
+                self.pid,
+                record.buffer,
+                dt_ns,
+                current.durations.len(),
+                current.total_duration.as_nanos(),
+                self.per_buffer.len(),
+            );
+        }
+        current.durations.front().copied()
     }
+
+    /// Insert an unseen buffer handle, or recycle the stalest tracked slot in
+    /// place (reusing its `VecDeque` allocation) when at [`MAX_TRACKED_BUFFERS`].
+    fn insert_or_evict(&mut self, record: FrameRecord) {
+        if self.per_buffer.len() >= MAX_TRACKED_BUFFERS {
+            if let Some(slot) = self
+                .per_buffer
+                .iter_mut()
+                .min_by_key(|(_, h)| h.last_ktime_ns)
+            {
+                let evicted_buf = slot.0;
+                let evicted_ktime = slot.1.last_ktime_ns;
+                let evicted_len = slot.1.durations.len();
+                slot.0 = record.buffer;
+                slot.1.last_ktime_ns = record.ktime_ns;
+                slot.1.durations.clear();
+                slot.1.total_duration = Duration::ZERO;
+                if kala_debug_enabled!(target: TARGET) {
+                    log_evicted(
+                        self.pid,
+                        evicted_buf,
+                        evicted_ktime,
+                        evicted_len,
+                        record.buffer,
+                        record.ktime_ns,
+                    );
+                }
+            }
+            return;
+        }
+
+        self.per_buffer.push((
+            record.buffer,
+            BufferHistory {
+                last_ktime_ns: record.ktime_ns,
+                durations: VecDeque::with_capacity(PER_BUFFER_HISTORY),
+                total_duration: Duration::ZERO,
+            },
+        ));
+        if kala_debug_enabled!(target: TARGET) {
+            log_new_buffer(
+                self.pid,
+                record.buffer,
+                record.ktime_ns,
+                self.per_buffer.len(),
+            );
+        }
+    }
+}
+
+// Out-of-line cold log helpers keep `BufferTimes::record`'s stack frame and
+// register allocation identical to a non-logging build when debug/trace is off.
+
+#[cold]
+#[inline(never)]
+fn log_evicted(
+    pid: Pid,
+    evicted_buf: u64,
+    evicted_ktime: u64,
+    evicted_len: usize,
+    new_buf: u64,
+    ktime_ns: u64,
+) {
+    kala_debug!(
+        target: TARGET,
+        "pid={pid} evicted stalest buffer {evicted_buf:#x} (last_ktime_ns={evicted_ktime}, history_len={evicted_len}) for buffer {new_buf:#x} (ktime_ns={ktime_ns})"
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn log_new_buffer(pid: Pid, buffer: u64, ktime_ns: u64, tracked: usize) {
+    kala_debug!(
+        target: TARGET,
+        "pid={pid} tracking new buffer {buffer:#x} (ktime_ns={ktime_ns}, tracked={tracked}/{MAX_TRACKED_BUFFERS})"
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn log_zero_delta(pid: Pid, buffer: u64, ktime_ns: u64, prev_ktime_ns: u64) {
+    kala_trace!(
+        target: TARGET,
+        "pid={pid} ignoring non-advancing timestamp on buffer {buffer:#x} (ktime_ns={ktime_ns}, prev_ktime_ns={prev_ktime_ns})"
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn log_window_rollover(pid: Pid, buffer: u64, evicted_ns: u128, dt_ns: u64) {
+    kala_trace!(
+        target: TARGET,
+        "pid={pid} buffer {buffer:#x} history window rolled over (evicted_ns={evicted_ns}, new_ns={dt_ns})"
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn log_suppressed(
+    pid: Pid,
+    buffer: u64,
+    dt_ns: u64,
+    active_buffer: u64,
+    max_len: usize,
+    tracked: usize,
+) {
+    kala_trace!(
+        target: TARGET,
+        "pid={pid} buffer {buffer:#x} dt_ns={dt_ns} suppressed (active_buffer={active_buffer:#x}, max_len={max_len}, tracked={tracked})"
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn log_yielded(
+    pid: Pid,
+    buffer: u64,
+    dt_ns: u64,
+    history_len: usize,
+    total_ns: u128,
+    tracked: usize,
+) {
+    kala_trace!(
+        target: TARGET,
+        "pid={pid} buffer {buffer:#x} yielded frametime_ns={dt_ns} (history_len={history_len}, total_ns={total_ns}, tracked={tracked})"
+    );
 }

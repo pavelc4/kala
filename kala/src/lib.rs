@@ -26,6 +26,24 @@
 //! # }
 //! ```
 //!
+//! ## Logging & Observability
+//!
+//! `kala-ebpf` emits detailed lifecycle, ELF resolution, epoll, tracker, and
+//! kernel drop telemetry across dedicated module targets:
+//!
+//! * `kala_ebpf::loader` — `RLIMIT_MEMLOCK` adjustment and embedded BPF ELF load
+//! * `kala_ebpf::resolver` — `mmap`, ELF scan, per-symbol classification/rejection, fallbacks
+//! * `kala_ebpf::uprobe` — per-candidate attach attempts, active symbol/offset, kernel counters
+//! * `kala_ebpf::tracker` — ring-buffer drains, buffer churn/eviction, active-buffer selection
+//! * `kala_ebpf::probe` — `FrameProbe` attach/detach, epoll wakeups, deadlines, frame yields
+//!
+//! Cargo features control the backend:
+//!
+//! * `tracing` (default) — emits native `tracing` events (zero-alloc when filtered out
+//!   or paired with a stack-buffered subscriber).
+//! * `log` — emits standard `log` facade records (`default-features = false, features = ["log"]`).
+//! * Neither (`default-features = false`) — compiles all logging calls out completely.
+//!
 //! ## Requirements
 //!
 //! * Linux kernel with eBPF uprobe and ring-buffer support
@@ -54,6 +72,7 @@
 
 mod error;
 mod loader;
+mod logging;
 mod tracker;
 mod uprobe;
 
@@ -64,6 +83,7 @@ pub mod wire;
 mod tests;
 
 pub use error::{ProbeError, Result};
+pub use wire::KernelStats;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -74,8 +94,11 @@ use std::{
 
 use mio::{Events, Interest, Poll, Token, event::Event, unix::SourceFd};
 
+use logging::{kala_debug, kala_error, kala_info, kala_trace, kala_warn};
 use tracker::FrameTracker;
 use uprobe::QueueBufferProbe;
+
+const TARGET: &str = "kala_ebpf::probe";
 
 /// Linux process id.
 pub type Pid = i32;
@@ -119,8 +142,20 @@ impl FrameProbe {
     /// memlock limit cannot be raised, or the embedded eBPF program
     /// fails to initialize.
     pub fn new() -> Result<Self> {
+        let poll = match Poll::new() {
+            Ok(poll) => poll,
+            Err(err) => {
+                kala_error!(target: TARGET, "failed to create mio::Poll: {err}");
+                return Err(err.into());
+            }
+        };
+        kala_debug!(
+            target: TARGET,
+            "initialized FrameProbe (poll_fd={}, event_capacity={EVENT_CAPACITY})",
+            poll.as_raw_fd()
+        );
         Ok(Self {
-            poll: Poll::new()?,
+            poll,
             events: Events::with_capacity(EVENT_CAPACITY),
             targets: HashMap::new(),
             pending: VecDeque::with_capacity(EVENT_CAPACITY),
@@ -144,19 +179,43 @@ impl FrameProbe {
     /// first in this same function.
     pub fn attach(&mut self, pid: Pid) -> Result<()> {
         if pid <= 0 {
+            kala_warn!(target: TARGET, "attach rejected invalid pid={pid}");
             return Err(ProbeError::InvalidPid(pid));
         }
         if self.targets.contains_key(&pid) {
+            kala_debug!(
+                target: TARGET,
+                "pid={pid} already attached; ignoring duplicate attach"
+            );
             return Ok(());
         }
-        let mut tracker = FrameTracker::new(QueueBufferProbe::attach(pid)?);
+        let mut tracker = FrameTracker::new(pid, QueueBufferProbe::attach(pid)?);
         let fd = tracker.probe.ring().as_raw_fd();
         // `pid` was validated positive above; this cannot fail.
         let token = Token(usize::try_from(pid).expect("pid validated positive in attach"));
-        self.poll
-            .registry()
-            .register(&mut SourceFd(&fd), token, Interest::READABLE)?;
+        kala_debug!(
+            target: TARGET,
+            "pid={pid} registering ring_fd={fd} with epoll (token={})",
+            token.0
+        );
+        if let Err(err) =
+            self.poll
+                .registry()
+                .register(&mut SourceFd(&fd), token, Interest::READABLE)
+        {
+            kala_error!(
+                target: TARGET,
+                "pid={pid} failed to register ring_fd={fd} with epoll: {err}"
+            );
+            return Err(err.into());
+        }
+        let symbol = tracker.probe.attached_symbol().to_owned();
         self.targets.insert(pid, tracker);
+        kala_info!(
+            target: TARGET,
+            "attached pid={pid} (ring_fd={fd}, symbol={symbol}, attached_total={})",
+            self.targets.len()
+        );
         Ok(())
     }
 
@@ -171,11 +230,49 @@ impl FrameProbe {
         // the epoll CTL below still refers to a living descriptor, and
         // a failed deregistration still leaves the PID detached.
         let Some(mut tracker) = self.targets.remove(&pid) else {
+            kala_debug!(
+                target: TARGET,
+                "detach called for unattached pid={pid}"
+            );
             return Ok(false);
         };
+        let pending_before = self.pending.len();
         self.pending.retain(|&queued| queued != pid);
+        let purged_pending = pending_before - self.pending.len();
+
+        match tracker.probe.kernel_stats() {
+            Ok(stats) if stats.has_anomalies() => kala_warn!(
+                target: TARGET,
+                "detaching pid={pid} with kernel anomalies (submitted={}, ring_drops={}, arg_read_fails={}, purged_pending={purged_pending})",
+                stats.submitted,
+                stats.ring_drops,
+                stats.arg_read_fails
+            ),
+            Ok(stats) => kala_info!(
+                target: TARGET,
+                "detaching pid={pid} (submitted={}, ring_drops=0, arg_read_fails=0, purged_pending={purged_pending}, remaining_attached={})",
+                stats.submitted,
+                self.targets.len()
+            ),
+            Err(err) => kala_warn!(
+                target: TARGET,
+                "detaching pid={pid} (failed to read kernel_stats: {err}, purged_pending={purged_pending}, remaining_attached={})",
+                self.targets.len()
+            ),
+        }
+
         let fd = tracker.probe.ring().as_raw_fd();
-        self.poll.registry().deregister(&mut SourceFd(&fd))?;
+        kala_debug!(
+            target: TARGET,
+            "pid={pid} deregistering ring_fd={fd} from epoll"
+        );
+        if let Err(err) = self.poll.registry().deregister(&mut SourceFd(&fd)) {
+            kala_warn!(
+                target: TARGET,
+                "pid={pid} failed to deregister ring_fd={fd} from epoll: {err}"
+            );
+            return Err(err.into());
+        }
         Ok(true)
     }
 
@@ -184,6 +281,10 @@ impl FrameProbe {
     /// `timeout` elapses without yielding a frame.
     pub fn recv_with_deadline(&mut self, timeout: Duration) -> Option<(Pid, Duration)> {
         if self.targets.is_empty() && self.pending.is_empty() {
+            kala_trace!(
+                target: TARGET,
+                "recv_with_deadline returning None immediately (no attached targets)"
+            );
             return None;
         }
         // Compute deadline lazily so burst drains from `pending` skip `clock_gettime`.
@@ -198,6 +299,12 @@ impl FrameProbe {
                     // Re-queue so remaining records in this ring buffer get pumped
                     // on subsequent calls without waiting on edge-triggered epoll.
                     self.pending.push_back(pid);
+                    kala_trace!(
+                        target: TARGET,
+                        "recv_with_deadline yielded pid={pid} frametime_us={} pending={}",
+                        duration.as_micros(),
+                        self.pending.len()
+                    );
                     return Some((pid, duration));
                 }
                 // When tracker.pump() returns None, this PID's ring buffer is completely drained.
@@ -205,7 +312,14 @@ impl FrameProbe {
             }
 
             let dl = *deadline.get_or_insert_with(|| Instant::now().checked_add(timeout));
-            let remaining = remaining_timeout(dl, timeout, polled_once)?;
+            let Some(remaining) = remaining_timeout(dl, timeout, polled_once) else {
+                kala_trace!(
+                    target: TARGET,
+                    "recv_with_deadline expired (requested_us={}, polled_once={polled_once})",
+                    timeout.as_micros()
+                );
+                return None;
+            };
             polled_once = true;
 
             if !self.poll_into_pending(remaining) {
@@ -219,6 +333,10 @@ impl FrameProbe {
     /// latency of the `pump()` call and burst count since last epoll wait.
     pub fn recv_with_stats(&mut self, timeout: Duration) -> Option<FrameEvent> {
         if self.targets.is_empty() && self.pending.is_empty() {
+            kala_trace!(
+                target: TARGET,
+                "recv_with_stats returning None immediately (no attached targets)"
+            );
             return None;
         }
         let mut deadline: Option<Option<Instant>> = None;
@@ -234,6 +352,13 @@ impl FrameProbe {
                     if let Some(duration) = duration {
                         self.burst_count += 1;
                         self.pending.push_back(pid);
+                        kala_trace!(
+                            target: TARGET,
+                            "recv_with_stats yielded pid={pid} frametime_us={} ring_records={records} pump_latency_ns={pump_latency_ns} burst_count={} pending={}",
+                            duration.as_micros(),
+                            self.burst_count,
+                            self.pending.len()
+                        );
                         return Some(FrameEvent {
                             pid,
                             frametime: duration,
@@ -248,7 +373,14 @@ impl FrameProbe {
             }
 
             let dl = *deadline.get_or_insert_with(|| Instant::now().checked_add(timeout));
-            let remaining = remaining_timeout(dl, timeout, polled_once)?;
+            let Some(remaining) = remaining_timeout(dl, timeout, polled_once) else {
+                kala_trace!(
+                    target: TARGET,
+                    "recv_with_stats expired (requested_us={}, polled_once={polled_once})",
+                    timeout.as_micros()
+                );
+                return None;
+            };
             polled_once = true;
 
             self.burst_count = 0;
@@ -262,15 +394,48 @@ impl FrameProbe {
     /// Returns `false` if timed out or a non-`EINTR` poll error occurred.
     fn poll_into_pending(&mut self, remaining: Duration) -> bool {
         self.events.clear();
+        kala_trace!(
+            target: TARGET,
+            "epoll_wait starting (remaining_us={}, attached={})",
+            remaining.as_micros(),
+            self.targets.len()
+        );
         match self.poll.poll(&mut self.events, Some(remaining)) {
-            Ok(()) if self.events.is_empty() => false,
+            Ok(()) if self.events.is_empty() => {
+                kala_trace!(
+                    target: TARGET,
+                    "epoll_wait timed out with 0 events (remaining_us={})",
+                    remaining.as_micros()
+                );
+                false
+            }
             Ok(()) => {
+                let before = self.pending.len();
                 self.pending
                     .extend(self.events.iter().filter_map(pid_from_event));
+                let enqueued = self.pending.len() - before;
+                kala_trace!(
+                    target: TARGET,
+                    "epoll_wait ready (enqueued={enqueued}, pending_total={})",
+                    self.pending.len()
+                );
                 true
             }
-            Err(err) if err.kind() == ErrorKind::Interrupted => true,
-            Err(_) => false,
+            Err(err) if err.kind() == ErrorKind::Interrupted => {
+                kala_debug!(
+                    target: TARGET,
+                    "epoll_wait interrupted (EINTR); retrying within remaining budget"
+                );
+                true
+            }
+            Err(err) => {
+                kala_warn!(
+                    target: TARGET,
+                    "epoll_wait failed unexpectedly (kind={:?}): {err}",
+                    err.kind()
+                );
+                false
+            }
         }
     }
 
@@ -280,14 +445,44 @@ impl FrameProbe {
         self.targets.len()
     }
 
+    /// Mangled `libgui.so` symbol currently attached for `pid`, if attached.
+    #[must_use]
+    pub fn attached_symbol(&self, pid: Pid) -> Option<&str> {
+        self.targets
+            .get(&pid)
+            .map(|tracker| tracker.probe.attached_symbol())
+    }
+
+    /// Read kernel-side eBPF telemetry counters for `pid` across all CPUs.
+    ///
+    /// Returns `Ok(None)` if `pid` is not currently attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProbeError::Map`] if reading the per-CPU `PROBE_STATS` map
+    /// fails.
+    pub fn kernel_stats(&self, pid: Pid) -> Result<Option<KernelStats>> {
+        let Some(tracker) = self.targets.get(&pid) else {
+            return Ok(None);
+        };
+        tracker.probe.kernel_stats().map(Some)
+    }
+
     /// Drain one queued record from the first attached tracker without
     /// waiting for epoll. Bench/tests use this to attribute costs to
     /// the ring-read path alone.
     pub fn pump_now(&mut self) -> Option<Duration> {
-        self.targets
+        let result = self
+            .targets
             .values_mut()
             .next()
-            .and_then(FrameTracker::pump)
+            .and_then(FrameTracker::pump);
+        kala_trace!(
+            target: TARGET,
+            "pump_now result={:?}",
+            result.map(|d| d.as_micros())
+        );
+        result
     }
 }
 
@@ -315,5 +510,14 @@ pub(crate) fn remaining_timeout(
 /// handing back a token we never registered — drop it instead of
 /// inventing a frame for a phantom PID.
 fn pid_from_event(event: &Event) -> Option<Pid> {
-    Pid::try_from(event.token().0).ok()
+    let raw = event.token().0;
+    if let Ok(pid) = Pid::try_from(raw) {
+        Some(pid)
+    } else {
+        kala_warn!(
+            target: TARGET,
+            "dropping unconvertible epoll token (raw={raw})"
+        );
+        None
+    }
 }

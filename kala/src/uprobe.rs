@@ -1,26 +1,38 @@
 //! Per-PID uprobe handle.
 //!
-//! Owns one [`aya::Ebpf`] instance and the uprobe program inside it.
-//! On drop the program is automatically unloaded.
+//! Owns one [`aya::Ebpf`] instance, its uprobe program, the persistent ring
+//! buffer reader, and the per-CPU kernel telemetry map. On drop the program
+//! is automatically unloaded.
 
-use std::num::NonZeroU32;
+use std::{borrow::Cow, num::NonZeroU32, os::unix::io::AsRawFd, time::Instant};
 
 use aya::{
     Ebpf,
-    maps::{MapData, RingBuf},
+    maps::{MapData, PerCpuArray, RingBuf},
     programs::{
         UProbe,
         uprobe::{UProbeAttachLocation, UProbeScope},
     },
 };
 
-use crate::error::{ProbeError, Result};
-use crate::loader;
-use crate::resolver::{self, DEFAULT_LIBGUI_PATH};
+use crate::{
+    Pid,
+    error::{ProbeError, Result},
+    loader,
+    logging::{kala_debug, kala_debug_enabled, kala_error, kala_info, kala_trace, kala_warn},
+    resolver::{self, DEFAULT_LIBGUI_PATH},
+    wire::{
+        KernelStats, PROBE_STATS_MAP, RING_BUF_MAP, STAT_ARG_READ_FAILS, STAT_RING_DROPS,
+        STAT_SUBMITTED,
+    },
+};
 
+const TARGET: &str = "kala_ebpf::uprobe";
 const PROGRAM_NAME: &str = "kala_frame_probe";
 
 pub struct QueueBufferProbe {
+    pid: Pid,
+    attached_symbol: Cow<'static, str>,
     bpf: Ebpf,
     /// Owned ring-buffer reader. Created once at attach: every pump
     /// re-mmaps two pages and re-raises kernel traffic if we rebuilt
@@ -28,6 +40,8 @@ pub struct QueueBufferProbe {
     /// from the meta page anyway, so one persistent reader is both
     /// cheaper and simpler to reason about.
     ring: RingBuf<MapData>,
+    /// Per-CPU kernel telemetry array (`submitted`, `ring_drops`, `arg_read_fails`).
+    stats: PerCpuArray<MapData, u64>,
 }
 
 impl QueueBufferProbe {
@@ -36,58 +50,220 @@ impl QueueBufferProbe {
     /// Uses dynamic ELF symbol discovery on [`DEFAULT_LIBGUI_PATH`] first and
     /// automatically falls back to [`resolver::FALLBACK_QUEUE_BUFFER_SYMBOLS`]
     /// if discovery fails or no dynamically discovered symbol can be attached.
-    pub fn attach(pid: i32) -> Result<Self> {
-        let target_pid = u32::try_from(pid)
-            .ok()
-            .and_then(NonZeroU32::new)
-            .ok_or(ProbeError::InvalidPid(pid))?;
+    pub fn attach(pid: Pid) -> Result<Self> {
+        let Some(target_pid) = u32::try_from(pid).ok().and_then(NonZeroU32::new) else {
+            kala_warn!(target: TARGET, "rejecting attach for invalid pid={pid}");
+            return Err(ProbeError::InvalidPid(pid));
+        };
+        let started = kala_debug_enabled!(target: TARGET).then(Instant::now);
         let scope = UProbeScope::OneProcess(target_pid);
 
+        kala_debug!(
+            target: TARGET,
+            "attaching uprobe (pid={pid}, lib={DEFAULT_LIBGUI_PATH}, program={PROGRAM_NAME})"
+        );
         let mut bpf = loader::load()?;
 
-        {
+        let attached_symbol = {
             let program: &mut UProbe = bpf
                 .program_mut(PROGRAM_NAME)
-                .ok_or(ProbeError::SymbolNotFound)?
+                .ok_or_else(|| {
+                    kala_error!(
+                        target: TARGET,
+                        "pid={pid} embedded eBPF object missing program {PROGRAM_NAME}"
+                    );
+                    ProbeError::SymbolNotFound
+                })?
                 .try_into()?;
-            program.load()?;
-            attach_first_candidate(program, scope)?;
+            if let Err(err) = program.load() {
+                kala_error!(
+                    target: TARGET,
+                    "pid={pid} failed to load BPF program {PROGRAM_NAME}: {err}"
+                );
+                return Err(err.into());
+            }
+            kala_debug!(
+                target: TARGET,
+                "pid={pid} verified and loaded BPF program {PROGRAM_NAME}"
+            );
+            attach_first_candidate(pid, program, scope)?
+        };
+
+        let ring_map = bpf.take_map(RING_BUF_MAP).ok_or_else(|| {
+            kala_error!(
+                target: TARGET,
+                "pid={pid} embedded eBPF object missing map {RING_BUF_MAP}"
+            );
+            ProbeError::SymbolNotFound
+        })?;
+        let ring = RingBuf::try_from(ring_map)?;
+
+        let stats_map = bpf.take_map(PROBE_STATS_MAP).ok_or_else(|| {
+            kala_error!(
+                target: TARGET,
+                "pid={pid} embedded eBPF object missing map {PROBE_STATS_MAP}"
+            );
+            ProbeError::SymbolNotFound
+        })?;
+        let stats = PerCpuArray::try_from(stats_map)?;
+
+        if let Some(t0) = started {
+            kala_debug!(
+                target: TARGET,
+                "pid={pid} opened BPF maps ({RING_BUF_MAP} fd={}, {PROBE_STATS_MAP}) in {}us",
+                ring.as_raw_fd(),
+                t0.elapsed().as_micros()
+            );
         }
 
-        let ring = RingBuf::try_from(bpf.take_map("RING_BUF").ok_or(ProbeError::SymbolNotFound)?)?;
-
-        Ok(Self { bpf, ring })
+        Ok(Self {
+            pid,
+            attached_symbol,
+            bpf,
+            ring,
+            stats,
+        })
     }
 
     /// The persistent ring-buffer reader for polling/reading.
     pub fn ring(&mut self) -> &mut RingBuf<MapData> {
         &mut self.ring
     }
+
+    /// Mangled symbol name that successfully attached for this PID.
+    pub fn attached_symbol(&self) -> &str {
+        &self.attached_symbol
+    }
+
+    /// Read and aggregate kernel-side counters across all CPUs.
+    pub fn kernel_stats(&self) -> Result<KernelStats> {
+        let submitted = sum_per_cpu(&self.stats, STAT_SUBMITTED)?;
+        let ring_drops = sum_per_cpu(&self.stats, STAT_RING_DROPS)?;
+        let arg_read_fails = sum_per_cpu(&self.stats, STAT_ARG_READ_FAILS)?;
+        let stats = KernelStats {
+            submitted,
+            ring_drops,
+            arg_read_fails,
+        };
+        kala_trace!(
+            target: TARGET,
+            "pid={} kernel_stats: submitted={} ring_drops={} arg_read_fails={}",
+            self.pid,
+            stats.submitted,
+            stats.ring_drops,
+            stats.arg_read_fails
+        );
+        Ok(stats)
+    }
 }
 
 impl Drop for QueueBufferProbe {
     fn drop(&mut self) {
+        match self.kernel_stats() {
+            Ok(stats) if stats.has_anomalies() => kala_warn!(
+                target: TARGET,
+                "pid={} dropping probe with kernel anomalies (symbol={}, submitted={}, ring_drops={}, arg_read_fails={})",
+                self.pid,
+                self.attached_symbol,
+                stats.submitted,
+                stats.ring_drops,
+                stats.arg_read_fails
+            ),
+            Ok(stats) => kala_debug!(
+                target: TARGET,
+                "pid={} dropping probe (symbol={}, submitted={}, ring_drops=0, arg_read_fails=0)",
+                self.pid,
+                self.attached_symbol,
+                stats.submitted
+            ),
+            Err(err) => kala_warn!(
+                target: TARGET,
+                "pid={} failed to read final kernel_stats during drop: {err}",
+                self.pid
+            ),
+        }
+
         if let Some(program) = self
             .bpf
             .program_mut(PROGRAM_NAME)
             .and_then(|p| TryInto::<&mut UProbe>::try_into(p).ok())
         {
-            let _ = program.unload();
+            match program.unload() {
+                Ok(()) => kala_debug!(
+                    target: TARGET,
+                    "pid={} unloaded uprobe {PROGRAM_NAME} (symbol={})",
+                    self.pid,
+                    self.attached_symbol
+                ),
+                Err(err) => kala_warn!(
+                    target: TARGET,
+                    "pid={} failed to unload uprobe {PROGRAM_NAME}: {err}",
+                    self.pid
+                ),
+            }
         }
     }
 }
 
-fn attach_first_candidate(program: &mut UProbe, scope: UProbeScope) -> Result<()> {
+fn attach_first_candidate(
+    pid: Pid,
+    program: &mut UProbe,
+    scope: UProbeScope,
+) -> Result<Cow<'static, str>> {
+    let candidates = resolver::default_candidates();
+    let total = candidates.len();
+    kala_debug!(
+        target: TARGET,
+        "pid={pid} trying up to {total} uprobe candidates on {DEFAULT_LIBGUI_PATH}"
+    );
+
     let mut last_err = ProbeError::SymbolNotFound;
-    for candidate in resolver::default_candidates() {
+    for (idx, candidate) in candidates.iter().enumerate() {
         let location = candidate.file_offset().map_or_else(
             || UProbeAttachLocation::Symbol(candidate.name()),
             UProbeAttachLocation::AbsoluteOffset,
         );
+        kala_debug!(
+            target: TARGET,
+            "pid={pid} candidate {}/{total}: symbol={} source={:?} tier={:?} location={location:?}",
+            idx + 1,
+            candidate.name(),
+            candidate.source(),
+            candidate.tier()
+        );
         match program.attach([location], DEFAULT_LIBGUI_PATH, scope) {
-            Ok(_) => return Ok(()),
-            Err(e) => last_err = ProbeError::from(e),
+            Ok(_) => {
+                kala_info!(
+                    target: TARGET,
+                    "pid={pid} attached uprobe (symbol={}, source={:?}, tier={:?}, offset={:?}, attempt={}/{total})",
+                    candidate.name(),
+                    candidate.source(),
+                    candidate.tier(),
+                    candidate.file_offset(),
+                    idx + 1
+                );
+                return Ok(candidate.name_cow());
+            }
+            Err(err) => {
+                kala_debug!(
+                    target: TARGET,
+                    "pid={pid} candidate {}/{total} ({}) failed: {err}",
+                    idx + 1,
+                    candidate.name()
+                );
+                last_err = ProbeError::from(err);
+            }
         }
     }
+
+    kala_error!(
+        target: TARGET,
+        "pid={pid} exhausted all {total} uprobe candidates on {DEFAULT_LIBGUI_PATH}: {last_err}"
+    );
     Err(last_err)
+}
+
+fn sum_per_cpu(stats: &PerCpuArray<MapData, u64>, index: u32) -> Result<u64> {
+    let values = stats.get(&index, 0)?;
+    Ok(values.iter().copied().fold(0u64, u64::wrapping_add))
 }

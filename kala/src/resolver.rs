@@ -25,6 +25,12 @@ use std::{
 use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
 use thiserror::Error;
 
+use crate::logging::{
+    kala_debug, kala_debug_enabled, kala_info, kala_trace, kala_trace_enabled, kala_warn,
+};
+
+const TARGET: &str = "kala_ebpf::resolver";
+
 /// Default path to Android's 64-bit `libgui.so` shared library.
 pub const DEFAULT_LIBGUI_PATH: &str = "/system/lib64/libgui.so";
 
@@ -146,6 +152,10 @@ impl ResolvedSymbol {
     pub fn file_offset(&self) -> Option<u64> {
         self.file_offset
     }
+
+    pub(crate) fn name_cow(&self) -> Cow<'static, str> {
+        self.name.clone()
+    }
 }
 
 /// Return the cached candidate list for [`DEFAULT_LIBGUI_PATH`].
@@ -154,7 +164,13 @@ impl ResolvedSymbol {
 /// return a borrowed slice with zero allocations.
 #[must_use]
 pub fn default_candidates() -> &'static [ResolvedSymbol] {
-    DEFAULT_CANDIDATES.get_or_init(|| resolve_candidates_for_path(Path::new(DEFAULT_LIBGUI_PATH)))
+    DEFAULT_CANDIDATES.get_or_init(|| {
+        kala_debug!(
+            target: TARGET,
+            "initializing cached symbol table for {DEFAULT_LIBGUI_PATH}"
+        );
+        resolve_candidates_for_path(Path::new(DEFAULT_LIBGUI_PATH))
+    })
 }
 
 /// Resolve ordered uprobe symbol candidates for the ELF binary at `path`.
@@ -186,8 +202,39 @@ pub fn default_candidates() -> &'static [ResolvedSymbol] {
 /// ```
 #[must_use]
 pub fn resolve_candidates_for_path(path: &Path) -> Vec<ResolvedSymbol> {
-    let mut resolved = discover_symbols_in_path(path).unwrap_or_default();
+    let mut resolved = match discover_symbols_in_path(path) {
+        Ok(found) if found.is_empty() => {
+            kala_warn!(
+                target: TARGET,
+                "dynamic ELF discovery found 0 Surface::queueBuffer candidates in {}; using hardcoded fallback table",
+                path.display()
+            );
+            found
+        }
+        Ok(found) => found,
+        Err(err) => {
+            kala_warn!(
+                target: TARGET,
+                "dynamic ELF discovery failed for {}: {err}; using hardcoded fallback table",
+                path.display()
+            );
+            Vec::new()
+        }
+    };
+    let dynamic_count = resolved.len();
     append_fallbacks(&mut resolved);
+    let fallback_count = resolved.len() - dynamic_count;
+    if let Some(top) = resolved.first() {
+        kala_info!(
+            target: TARGET,
+            "resolved {} candidates for {} (dynamic={dynamic_count}, fallback={fallback_count}, top={}, tier={:?}, offset={:?})",
+            resolved.len(),
+            path.display(),
+            top.name(),
+            top.tier(),
+            top.file_offset()
+        );
+    }
     resolved
 }
 
@@ -206,8 +253,34 @@ pub fn resolve_candidates_for_path(path: &Path) -> Vec<ResolvedSymbol> {
 /// hardcoded fallbacks appended.
 #[must_use]
 pub fn resolve_candidates_from_bytes(elf_bytes: &[u8]) -> Vec<ResolvedSymbol> {
-    let mut resolved = discover_symbols_in_elf(elf_bytes).unwrap_or_default();
+    let mut resolved = match discover_symbols_in_elf(elf_bytes) {
+        Ok(found) if found.is_empty() => {
+            kala_warn!(
+                target: TARGET,
+                "dynamic ELF discovery found 0 Surface::queueBuffer candidates in buffer ({} bytes); using hardcoded fallback table",
+                elf_bytes.len()
+            );
+            found
+        }
+        Ok(found) => found,
+        Err(err) => {
+            kala_warn!(
+                target: TARGET,
+                "dynamic ELF discovery failed for buffer ({} bytes): {err}; using hardcoded fallback table",
+                elf_bytes.len()
+            );
+            Vec::new()
+        }
+    };
+    let dynamic_count = resolved.len();
     append_fallbacks(&mut resolved);
+    let fallback_count = resolved.len() - dynamic_count;
+    kala_debug!(
+        target: TARGET,
+        "resolved {} candidates from buffer ({} bytes, dynamic={dynamic_count}, fallback={fallback_count})",
+        resolved.len(),
+        elf_bytes.len()
+    );
     resolved
 }
 
@@ -231,6 +304,11 @@ pub fn resolve_candidates_from_bytes(elf_bytes: &[u8]) -> Vec<ResolvedSymbol> {
 /// Returns [`ResolveError::Io`] if `path` cannot be opened or mapped, or
 /// [`ResolveError::Elf`] if the file is not a valid ELF binary.
 pub fn discover_symbols_in_path(path: &Path) -> Result<Vec<ResolvedSymbol>, ResolveError> {
+    kala_debug!(
+        target: TARGET,
+        "starting dynamic ELF discovery for {}",
+        path.display()
+    );
     let Some(mapped) = MappedFile::open(path)? else {
         return discover_symbols_in_elf(&[]);
     };
@@ -254,6 +332,11 @@ impl MappedFile {
             io::Error::new(io::ErrorKind::InvalidData, "file exceeds address space")
         })?;
         if len == 0 {
+            kala_warn!(
+                target: TARGET,
+                "ELF file {} is empty (0 bytes)",
+                path.display()
+            );
             return Ok(None);
         }
 
@@ -270,10 +353,21 @@ impl MappedFile {
             )
         };
         if addr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            kala_warn!(
+                target: TARGET,
+                "mmap failed for {} (len={len}): {err}",
+                path.display()
+            );
+            return Err(err);
         }
         let ptr =
             NonNull::new(addr).ok_or_else(|| io::Error::other("mmap returned null pointer"))?;
+        kala_debug!(
+            target: TARGET,
+            "mmap'd {} ({len} bytes read-only)",
+            path.display()
+        );
         Ok(Some(Self { ptr, len }))
     }
 
@@ -291,6 +385,7 @@ impl Drop for MappedFile {
         unsafe {
             libc::munmap(self.ptr.as_ptr(), self.len);
         }
+        kala_trace!(target: TARGET, "munmap'd {} bytes", self.len);
     }
 }
 
@@ -313,11 +408,37 @@ impl Drop for MappedFile {
 /// Returns [`ResolveError::Elf`] if `elf_bytes` cannot be parsed as an ELF
 /// object.
 pub fn discover_symbols_in_elf(elf_bytes: &[u8]) -> Result<Vec<ResolvedSymbol>, ResolveError> {
-    let file = object::File::parse(elf_bytes)?;
+    let file = match object::File::parse(elf_bytes) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            kala_warn!(
+                target: TARGET,
+                "ELF parse failed ({} bytes): {err}",
+                elf_bytes.len()
+            );
+            return Err(err.into());
+        }
+    };
+    kala_debug!(
+        target: TARGET,
+        "parsed ELF ({} bytes, arch={:?}, endian={:?}, is_64={})",
+        elf_bytes.len(),
+        file.architecture(),
+        file.endianness(),
+        file.is_64()
+    );
+
+    let debug_on = kala_debug_enabled!(target: TARGET);
+    let trace_on = kala_trace_enabled!(target: TARGET);
+    let mut scanned = 0usize;
     let mut ranked: Vec<(SymbolTier, u8, ResolvedSymbol)> = Vec::new();
 
     for sym in file.dynamic_symbols().chain(file.symbols()) {
+        scanned += 1;
         if sym.kind() != SymbolKind::Text || !sym.is_definition() || sym.address() == 0 {
+            if trace_on {
+                log_non_attachable_symbol(&sym);
+            }
             continue;
         }
         let Ok(name) = sym.name() else {
@@ -331,6 +452,9 @@ pub fn discover_symbols_in_elf(elf_bytes: &[u8]) -> Result<Vec<ResolvedSymbol>, 
                     .checked_sub(section.address())?
                     .checked_add(section_offset)
             });
+            if debug_on {
+                log_matched_candidate(name, tier, sub_rank, sym.address(), file_offset);
+            }
             ranked.push((
                 tier,
                 sub_rank,
@@ -342,9 +466,12 @@ pub fn discover_symbols_in_elf(elf_bytes: &[u8]) -> Result<Vec<ResolvedSymbol>, 
                     file_offset,
                 },
             ));
+        } else if trace_on {
+            log_rejected_symbol(name);
         }
     }
 
+    let raw_matches = ranked.len();
     ranked.sort_unstable_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
@@ -353,13 +480,36 @@ pub fn discover_symbols_in_elf(elf_bytes: &[u8]) -> Result<Vec<ResolvedSymbol>, 
     });
     ranked.dedup_by(|a, b| a.2.name == b.2.name);
 
+    kala_debug!(
+        target: TARGET,
+        "ELF symbol scan complete (scanned={scanned}, raw_matches={raw_matches}, unique={})",
+        ranked.len()
+    );
+    if trace_on {
+        for (idx, (tier, sub_rank, sym)) in ranked.iter().enumerate() {
+            kala_trace!(
+                target: TARGET,
+                "ranked[{idx}]: {} (tier={tier:?}, sub_rank={sub_rank}, vaddr={:?}, file_offset={:?})",
+                sym.name(),
+                sym.address(),
+                sym.file_offset()
+            );
+        }
+    }
+
     Ok(ranked.into_iter().map(|(_, _, sym)| sym).collect())
 }
 
 fn append_fallbacks(resolved: &mut Vec<ResolvedSymbol>) {
     resolved.reserve(FALLBACK_QUEUE_BUFFER_SYMBOLS.len());
     for &fallback in FALLBACK_QUEUE_BUFFER_SYMBOLS {
-        if !resolved.iter().any(|existing| existing.name() == fallback) {
+        if resolved.iter().any(|existing| existing.name() == fallback) {
+            kala_trace!(
+                target: TARGET,
+                "fallback symbol already discovered dynamically, skipping duplicate: {fallback}"
+            );
+        } else {
+            kala_trace!(target: TARGET, "appending fallback symbol: {fallback}");
             resolved.push(ResolvedSymbol {
                 name: Cow::Borrowed(fallback),
                 source: ResolutionSource::Fallback,
@@ -368,6 +518,62 @@ fn append_fallbacks(resolved: &mut Vec<ResolvedSymbol>) {
                 file_offset: None,
             });
         }
+    }
+}
+
+/// Human-readable classification reason for trace logs when a Surface-related
+/// symbol is excluded from uprobe candidates.
+fn rejection_reason(symbol: &str) -> &'static str {
+    if CLONE_SUFFIXES.iter().any(|suffix| symbol.contains(suffix)) {
+        return "compiler_clone_suffix";
+    }
+    match parse_android_surface_method(symbol) {
+        None => "non_surface_namespace",
+        Some((method, _)) if method.contains("DEPRECATED") => "deprecated_method",
+        Some(_) => "non_queue_buffer_method",
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn log_non_attachable_symbol(sym: &object::Symbol<'_, '_>) {
+    if let Ok(name) = sym.name()
+        && name.contains("queueBuffer")
+    {
+        kala_trace!(
+            target: TARGET,
+            "skipping non-attachable symbol {name} (kind={:?}, defined={}, vaddr={:#x})",
+            sym.kind(),
+            sym.is_definition(),
+            sym.address()
+        );
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn log_matched_candidate(
+    name: &str,
+    tier: SymbolTier,
+    sub_rank: u8,
+    vaddr: u64,
+    file_offset: Option<u64>,
+) {
+    kala_debug!(
+        target: TARGET,
+        "matched candidate: {name} (tier={tier:?}, sub_rank={sub_rank}, vaddr={vaddr:#x}, file_offset={file_offset:?})"
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn log_rejected_symbol(name: &str) {
+    if name.contains("queueBuffer") || name.contains("7Surface") {
+        kala_trace!(
+            target: TARGET,
+            "rejected symbol {name} (reason={})",
+            rejection_reason(name)
+        );
     }
 }
 
