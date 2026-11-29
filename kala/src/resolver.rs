@@ -75,6 +75,7 @@ pub enum ResolveError {
 
 /// Origin of a resolved symbol candidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ResolutionSource {
     /// Discovered dynamically from the target ELF's `.dynsym` or `.symtab`.
     Dynamic,
@@ -86,6 +87,7 @@ pub enum ResolutionSource {
 ///
 /// Variants are ordered from highest priority (lowest discriminant) to lowest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SymbolTier {
     /// `Surface::hook_queueBuffer(ANativeWindow*, ANativeWindowBuffer*, ...)`.
     /// Static C trampoline whose `arg(1)` is always a raw `ANativeWindowBuffer*`.
@@ -109,6 +111,7 @@ pub enum SymbolTier {
 
 /// A candidate symbol to attach the frame-time uprobe to.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ResolvedSymbol {
     // `Cow<'static, str>` avoids heap allocation for static fallback strings
     // while owning `String`s discovered dynamically from ELF files.

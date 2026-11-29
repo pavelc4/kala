@@ -27,6 +27,7 @@ pub const STAT_ARG_READ_FAILS: u32 = 2;
 /// Backed by a lock-free `PerCpuArray<u64>` inside the eBPF program, so
 /// incrementing counters on the uprobe hot path incurs zero atomic contention.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct KernelStats {
     /// Total [`FrameRecord`] entries submitted to the ring buffer.
     pub submitted: u64,
@@ -47,7 +48,11 @@ impl KernelStats {
 /// One ring-buffer record emitted by the BPF program on every
 /// `Surface::queueBuffer` call.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// `FrameRecord` has no field invariants — both fields are public `u64`s and
+// the only `unsafe` method is `from_ring_slice`'s unaligned pointer read.
+#[cfg_attr(feature = "serde", allow(clippy::unsafe_derive_deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FrameRecord {
     /// Kernel monotonic time at the moment `queueBuffer` was called,
     /// in nanoseconds (see `bpf_ktime_get_ns`).

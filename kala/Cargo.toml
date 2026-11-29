@@ -32,6 +32,10 @@ tracing = ["dep:tracing"]
 # android_logger, etc. When both `tracing` and `log` are enabled via feature
 # unification, `tracing` takes precedence to avoid duplicate output.
 log = ["dep:log"]
+# Enable `serde::Serialize` and `serde::Deserialize` on public telemetry and
+# symbol-resolution types (`FrameEvent`, `KernelStats`, `TargetInfo`,
+# `SupportReport`, `ResolvedSymbol`, `SymbolTier`, `ResolutionSource`).
+serde = ["dep:serde"]
 
 [dependencies]
 aya = "0.16.0"
@@ -39,11 +43,13 @@ libc = "0.2.191"
 log = { version = "0.4.29", optional = true }
 mio = { version = "1.2.5", features = ["os-ext"] }
 object = { version = "0.41.0", default-features = false, features = ["read_core", "elf", "std"] }
+serde = { version = "1.0.228", features = ["derive"], optional = true }
 thiserror = "2.0.21"
 tracing = { version = "0.1.44", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 object = { version = "0.41.0", default-features = false, features = ["write_std", "elf"] }
+serde_json = "1.0.149"
 
 [[example]]
 name = "basic"
