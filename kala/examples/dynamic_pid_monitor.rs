@@ -119,10 +119,10 @@ fn main() {
     };
     let (event_tx, event_rx) = mpsc::sync_channel(128);
     start_stdin_event_source(event_tx);
-    monitor_events(&mut probe, event_rx);
+    monitor_events(&mut probe, &event_rx);
 }
 
-fn monitor_events(probe: &mut FrameProbe, events: Receiver<ProcessEvent>) {
+fn monitor_events(probe: &mut FrameProbe, events: &Receiver<ProcessEvent>) {
     let mut tracked = HashSet::new();
     let mut next_liveness_check = Instant::now();
 

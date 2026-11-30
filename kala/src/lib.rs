@@ -66,7 +66,7 @@
 //! User space polls each ring buffer with `mio`, groups timestamps by buffer
 //! pointer, and selects one active buffer stream to estimate submission
 //! intervals. These intervals do not confirm when `SurfaceFlinger` presents a
-//! buffer or whether it misses a display deadline. Use Android FrameTimeline
+//! buffer or whether it misses a display deadline. Use Android `FrameTimeline`
 //! data, such as a Perfetto trace, for those results.
 
 mod error;

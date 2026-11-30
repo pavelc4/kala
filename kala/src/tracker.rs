@@ -7,7 +7,7 @@
 //!
 //! The active-buffer heuristic selects one stream to report and suppresses
 //! intervals from other in-flight buffers. Its output estimates producer-side
-//! submission cadence; it does not identify buffers presented by SurfaceFlinger.
+//! submission cadence; it does not identify buffers presented by `SurfaceFlinger`.
 
 use std::{collections::VecDeque, time::Duration};
 
