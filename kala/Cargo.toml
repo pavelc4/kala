@@ -1,6 +1,6 @@
 [package]
 name = "kala-ebpf"
-version = "0.2.0"
+version = "0.3.0"
 description = "Per-app frame-time probe for Android via eBPF uprobe on libgui Surface::queueBuffer"
 keywords = ["ebpf", "android", "frame-time", "uprobe", "aya"]
 categories = ["os::linux-apis", "external-ffi-bindings"]
@@ -26,7 +26,7 @@ include = [
 [features]
 default = ["tracing"]
 # Emit structured events via `tracing` (zero-alloc when filtered out or paired
-# with a stack-buffered subscriber such as auriya's DmesgLayer).
+# with a stack-buffered subscriber).
 tracing = ["dep:tracing"]
 # Emit records via the standard `log` facade for consumers using env_logger,
 # android_logger, etc. When both `tracing` and `log` are enabled via feature
@@ -50,6 +50,7 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"], op
 [dev-dependencies]
 object = { version = "0.41.0", default-features = false, features = ["write_std", "elf"] }
 serde_json = "1.0.149"
+tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
 
 [[example]]
 name = "basic"
@@ -70,3 +71,11 @@ path = "examples/multi_target.rs"
 [[example]]
 name = "jank_detector"
 path = "examples/jank_detector.rs"
+
+[[example]]
+name = "diagnostics"
+path = "examples/diagnostics.rs"
+
+[[example]]
+name = "dynamic_pid_monitor"
+path = "examples/dynamic_pid_monitor.rs"

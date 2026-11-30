@@ -1,16 +1,13 @@
 //! Per-PID frame tracker.
 //!
-//! Surface presentation is triple-buffered: `queueBuffer` is called
-//! for up to N back-buffers in flight, and the timestamps come back
-//! interleaved. To extract a clean "this frame's time" we group
-//! events by the buffer pointer and diff against the previous
-//! timestamp from the *same* buffer.
+//! Buffer submissions are triple-buffered: `queueBuffer` can be called
+//! for several back-buffers in flight, so timestamps arrive interleaved.
+//! Group events by buffer pointer and diff against the previous timestamp
+//! from the same buffer.
 //!
-//! To avoid double-counting (each frame would otherwise yield N
-//! frametimes), we only surface a frametime when it belongs to the
-//! buffer that currently has the longest history *and* shortest
-//! cumulative time — the same heuristic upstream uses to pick "the"
-//! active buffer.
+//! The active-buffer heuristic selects one stream to report and suppresses
+//! intervals from other in-flight buffers. Its output estimates producer-side
+//! submission cadence; it does not identify buffers presented by SurfaceFlinger.
 
 use std::{collections::VecDeque, time::Duration};
 
@@ -177,10 +174,8 @@ impl BufferTimes {
     }
 
     fn pick_active_buffer(&self) -> Option<(u64, usize)> {
-        // Pick the active buffer: among buffers tied for the longest non-empty
-        // history, the one with the smallest cumulative time is the
-        // currently-presenting back-buffer. (The others belong to
-        // queued-but-not-yet-shown frames.)
+        // Select one reporting stream: among buffers tied for the longest
+        // non-empty history, choose the one with the smallest cumulative time.
         let max_len = self
             .per_buffer
             .iter()

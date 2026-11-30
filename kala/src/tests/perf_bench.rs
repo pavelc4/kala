@@ -1,6 +1,6 @@
 //! Host micro-benchmarks for `kala-ebpf` hot paths (latency & throughput).
 //!
-//! Inspired by `auriya`'s `perf_bench.rs` (`measure_ns_per_op` + percentiles).
+//! Covers operation timing and percentile reporting for the probe implementation.
 //! Always run sequentially in release mode so benchmarks do not contend for CPU:
 //!
 //! ```bash

@@ -5,10 +5,9 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/pavelc4/kala/ci.yml?style=flat-square&label=CI)](https://github.com/pavelc4/kala/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](#license)
 
-Per-app frame-time probe for 64-bit Android, powered by an eBPF uprobe on
-libgui's `Surface::queueBuffer`. Drop it into any tool or 24/7 daemon that
-needs real, per-frame timing for a target app — no copying BPF programs or
-ring-buffer plumbing required.
+Per-app buffer-submission interval probe for 64-bit Android, using an eBPF
+uprobe on `libgui`'s `Surface::queueBuffer`. Kala records queue timestamps and
+buffer identities, then reports estimated producer-side cadence for a target app.
 
 ```rust
 use std::time::Duration;
@@ -30,49 +29,31 @@ while let Some((pid, frametime)) =
 }
 ```
 
-## Features & Daemon Ergonomics
+## Features
 
-* **Dynamic ELF symbol discovery** (`kala_ebpf::resolver`): zero-copy `mmap`
-  inspection of `/system/lib64/libgui.so` (`.dynsym` / `.symtab`), ABI-aware
-  ranking across Android 9–17 (`hook_queueBuffer`, `ANativeWindowBuffer*`,
-  `sp<GraphicBuffer>`, `queueBufferImpl`, `queueBufferInternal`), direct
-  `AbsoluteOffset` uprobe attachment, and hardcoded fallback table.
-* **Preflight readiness check** (`kala_ebpf::check_support()`): verifies
-  end-to-end kernel `BPF_PROG_LOAD`, maps (`RING_BUF`, `PROBE_STATS`), and a
-  dry-run uprobe attach on `/system/lib64/libgui.so` targeting the calling
-  process (`std::process::id()`), then unloads immediately — catching missing
-  `CONFIG_UPROBE_EVENTS` or SELinux denials before monitoring starts.
-* **24/7 daemon lifecycle**: `attached_pids()`, `detach_all()`, and
-  `prune_dead_pids()` (auto-detaches crashed or LMK-killed PIDs via
-  `kill(pid, 0)`), bounded per-PID buffer tracking (32 slots, zero-alloc
-  stalest eviction), and `64 KiB` per-PID ring buffers.
-* **Kernel & userspace telemetry**: lock-free per-CPU `PROBE_STATS` counters
-  (`KernelStats`: `submitted`, `ring_drops`, `arg_read_fails`),
-  `FrameProbe::kernel_stats(pid)`, `FrameProbe::attached_symbol(pid)`, and
-  `FrameProbe::target_info(pid)` / `all_target_info()`.
-* **Async / event-loop interop**: `FrameProbe` implements `AsRawFd` and
-  non-blocking `try_recv()` / `try_recv_with_stats()` for integration with
-  `tokio::io::unix::AsyncFd` or custom `epoll` loops.
+* Discovers and ranks `Surface::queueBuffer` symbols in `libgui.so` using
+  `mmap`, with file-offset attachment and fallback symbols.
+* `check_support()` tests BPF map creation, program verification, and a
+  temporary uprobe on the calling process.
+* `attached_pids()`, `detach_all()`, and `prune_dead_pids()` manage targets.
+  Each PID has a `64 KiB` ring buffer and tracks up to 32 buffers.
+* `kernel_stats(pid)` reports submitted records, ring drops, and argument-read
+  failures. `attached_symbol(pid)`, `target_info(pid)`, and `all_target_info()`
+  expose attachment details.
+* `AsRawFd`, `try_recv()`, and `try_recv_with_stats()` support external event
+  loops, including `tokio::io::unix::AsyncFd`.
 
-## Cargo Features & Logging
+## Cargo features and logging
 
-| Feature | Default | Description |
-| --- | --- | --- |
-| `tracing` | Yes | Emits `tracing` events across dedicated module targets (zero-alloc when filtered out or paired with stack-buffered subscribers). |
-| `log` | No | Emits `log` facade records (`default-features = false, features = ["log"]`). |
-| `serde` | No | Derives `Serialize` / `Deserialize` on `FrameEvent`, `KernelStats`, `TargetInfo`, `SupportReport`, `FrameRecord`, `ResolvedSymbol`, `SymbolTier`, and `ResolutionSource`. |
+* `tracing` is enabled by default. Initialize a subscriber in your application.
+* `log` uses the standard logger with
+  `default-features = false, features = ["log"]`.
+* `serde` adds serialization for telemetry and resolver types.
 
-Disable all logging at compile time with `default-features = false`.
+Use `default-features = false` to compile out library logging. When both logging
+features are enabled, `tracing` takes precedence.
 
-Module log targets for `RUST_LOG` / `EnvFilter`:
-
-* `kala_ebpf::loader` — `RLIMIT_MEMLOCK` adjustment and embedded BPF ELF load
-* `kala_ebpf::resolver` — `mmap`, ELF metadata, matched/rejected symbols, fallbacks
-* `kala_ebpf::uprobe` — per-candidate attach trials, winning symbol/offset, drop & `KernelStats`
-* `kala_ebpf::tracker` — ring-buffer saturation, buffer churn/eviction, active-buffer yields
-* `kala_ebpf::probe` — `FrameProbe` lifecycle, `check_support`, epoll wakeups, deadlines
-
-Example filters:
+Set `RUST_LOG` to filter all Kala logs or individual modules:
 
 ```bash
 # Maximum verbosity including per-frame and per-symbol rejection traces
@@ -103,15 +84,63 @@ RUST_LOG=kala_ebpf::resolver=trace,kala_ebpf=debug ./my_daemon
 
 ## How it works
 
-`Surface::queueBuffer` is called by every Android frame producer (NDK, OpenGL,
-Vulkan, system UI) right before a frame is handed to SurfaceFlinger. We attach
-a uprobe to it, capture the buffer pointer (used as a per-back-buffer key) and
-the kernel monotonic timestamp, update lock-free per-CPU kernel telemetry, and
-submit a `FrameRecord` to a `64 KiB` per-PID ring buffer.
+When a producer calls `Surface::queueBuffer`, Kala records the buffer pointer
+and kernel monotonic timestamp in a `FrameRecord`, updates per-CPU counters, and
+submits the record to a `64 KiB` per-PID ring buffer.
 
-User-space polls each ring buffer with `mio`, groups records by buffer pointer
-to undo triple-buffering interleave, and yields one frametime per displayed
-frame.
+User space polls the ring buffer with `mio`, groups timestamps by buffer pointer,
+and selects one active buffer stream to estimate submission intervals.
+
+## Measurement scope
+
+These intervals describe producer-side queue cadence. Kala does not observe
+SurfaceFlinger's latch or present time, so queue timestamps alone cannot confirm
+that a buffer appeared on screen or met its display deadline. Use Android
+FrameTimeline data from Perfetto to classify actual presentations and missed
+deadlines.
+
+## Dynamic PID tracking
+
+The `dynamic_pid_monitor` example reads lifecycle events from stdin and sends
+them to a single `FrameProbe` owner. It calls `prune_dead_pids()` periodically.
+An Android Binder `IProcessObserver` adapter can send the same events with
+`try_send`:
+
+```text
+foreground 1234
+background 1234
+died 1234
+```
+
+Build and run the sample as root on a 64-bit Android device:
+
+```bash
+cargo build --release --example dynamic_pid_monitor --target aarch64-linux-android
+adb push target/aarch64-linux-android/release/examples/dynamic_pid_monitor /data/local/tmp/
+adb shell su -c /data/local/tmp/dynamic_pid_monitor
+```
+
+Translate `onForegroundActivitiesChanged(pid, uid, true)` to a foreground
+event and `onProcessDied(pid, uid)` to a death event. Detach on background only
+when the app policy no longer wants that PID; multi-window or background
+rendering may continue. PID-exit callbacks and `prune_dead_pids()` should
+converge on the same idempotent detach path.
+
+## Diagnostics example
+
+The `diagnostics` example runs `check_support()` before attaching to a target,
+then prints the selected `libgui` symbol, frame intervals, and kernel counters.
+It initializes a `tracing` subscriber and reads its filter from `RUST_LOG`:
+
+```bash
+cargo build --release --example diagnostics --target aarch64-linux-android
+adb push target/aarch64-linux-android/release/examples/diagnostics /data/local/tmp/
+adb shell su -c "/data/local/tmp/diagnostics $(pidof com.instagram.android) 10"
+RUST_LOG=kala_ebpf=debug /data/local/tmp/diagnostics <pid> 10
+```
+
+`check_support()` proves kernel-map/program loading and a temporary attach to
+its own process. Attaching to the monitored PID remains a separate check.
 
 ## License
 

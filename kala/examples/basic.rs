@@ -1,4 +1,4 @@
-//! Minimal demo: attach to a PID, print frametimes for a while.
+//! Minimal demo: attach to a PID and print buffer-submission intervals.
 //!
 //! ```text
 //! cargo build --release --example basic

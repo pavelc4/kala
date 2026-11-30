@@ -1,6 +1,6 @@
 //! Concurrency, deadline-enforcement, and deadlock-freedom tests.
 //!
-//! Models how downstream Android daemons (such as `auriya`'s `EbpfFrameStream`
+//! Models how downstream Android daemons can own an `EbpfFrameStream`
 //! worker) drive [`FrameProbe`] and [`crate::resolver`], ensuring no operation
 //! can hang indefinitely, deadlock on lazy initialization, or panic on invalid
 //! lifecycle calls.
@@ -150,7 +150,7 @@ fn daemon_worker_loop_handles_rapid_commands_within_timeout() {
                     Cmd::Stop => return,
                 }
             }
-            // Mirrors `auriya`'s poll loop; with no attached targets this must
+            // Mirrors a downstream poll loop; with no attached targets this must
             // never stall command delivery.
             let _ = probe.recv_with_deadline(Duration::from_millis(50));
             match cmd_rx.recv_timeout(Duration::from_millis(5)) {

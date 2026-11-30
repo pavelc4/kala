@@ -5,7 +5,8 @@
 //!   calibration throughput, and capacity headroom ratio.
 //! - Memory: steady-state allocations (guaranteed zero in steady state), live
 //!   bytes, peak live bytes, RSS slope (kB/min), ring occupancy, and page faults.
-//! - Frametime: median, 1% low fps, and frames exceeding 1.5× vsync interval.
+//! - Queue cadence: median interval, estimated 1% low rate, and intervals
+//!   exceeding 1.5× a heuristic vsync period inferred from the median.
 //!
 //! ```text
 //! cargo build --release --example bench

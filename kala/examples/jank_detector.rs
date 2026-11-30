@@ -1,7 +1,8 @@
-//! Real-Time Jank & Stutter Detector.
+//! Queue-interval stall detector.
 //!
-//! Analyzes frame delivery to catch micro-stutters, frame pacing spikes,
-//! and dropped VSYNC deadlines in real-time.
+//! Compares `Surface::queueBuffer` intervals with a target frame period and
+//! flags long producer-side gaps. These estimates do not confirm dropped
+//! frames or missed SurfaceFlinger deadlines.
 //!
 //! Usage:
 //! ```text
@@ -38,9 +39,8 @@ fn main() {
 
     let expected_ft_ms = 1000.0 / target_fps;
     // Janks:
-    // Mild: > 1.5x expected frame time (1 missed VSYNC frame)
-    // Moderate: > 2.5x expected frame time (2+ missed frames)
-    // Severe / Stall: > 5.0x expected frame time (> 80ms at 60Hz)
+    // These bands flag long queue intervals relative to the caller's target.
+    // They do not establish that a display VSYNC deadline was missed.
     let mild_threshold_ms = expected_ft_ms * 1.5;
     let moderate_threshold_ms = expected_ft_ms * 2.5;
     let severe_threshold_ms = expected_ft_ms * 5.0;

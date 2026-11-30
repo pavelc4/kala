@@ -1,7 +1,8 @@
-//! Real-time FPS Monitor with 1% Low & 0.1% Low analytics.
+//! Buffer-submission interval monitor with percentile summaries.
 //!
-//! Measures real-time gaming FPS, frame-time pacing, 1% low, and 0.1% low metrics
-//! over a sliding window without impacting game performance.
+//! Estimates producer-side queue cadence, interval percentiles, and low-rate
+//! FPS from `Surface::queueBuffer` intervals. It does not confirm screen presents
+//! or classify missed display deadlines.
 //!
 //! Usage:
 //! ```text

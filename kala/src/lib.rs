@@ -1,9 +1,8 @@
 //! # kala-ebpf
 //!
-//! Per-app frame-time probe for Android, powered by eBPF uprobes on
-//! libgui's `Surface::queueBuffer`. Drop it into any tool that needs
-//! real, per-frame timing for a target app — no copying BPF programs
-//! or ring-buffer plumbing required.
+//! Per-app buffer-submission interval probe for Android, using an eBPF uprobe
+//! on `libgui`'s `Surface::queueBuffer`. It reports producer-side cadence for
+//! a target app through a Rust API.
 //!
 //! Repo: <https://github.com/pavelc4/kala>.
 //!
@@ -59,16 +58,16 @@
 //!
 //! ## How it works
 //!
-//! `Surface::queueBuffer` is called by every Android frame producer
-//! (NDK, OpenGL, Vulkan, system UI) right before a frame is handed to
-//! `SurfaceFlinger`. We attach a uprobe to it, capture the buffer
-//! pointer (used as a per-back-buffer key) and the kernel monotonic
-//! timestamp, and submit a [`FrameRecord`](wire::FrameRecord) to a
+//! `Surface::queueBuffer` runs when an Android producer submits a buffer to its
+//! consumer queue. Kala records the buffer pointer and a kernel monotonic
+//! timestamp in a [`FrameRecord`](wire::FrameRecord), then sends it through a
 //! per-PID ring buffer.
 //!
-//! User-space polls each ring buffer with `mio`, groups records by
-//! buffer pointer to undo triple-buffering, and yields one frametime
-//! per displayed frame.
+//! User space polls each ring buffer with `mio`, groups timestamps by buffer
+//! pointer, and selects one active buffer stream to estimate submission
+//! intervals. These intervals do not confirm when `SurfaceFlinger` presents a
+//! buffer or whether it misses a display deadline. Use Android FrameTimeline
+//! data, such as a Perfetto trace, for those results.
 
 mod error;
 mod loader;
@@ -111,7 +110,7 @@ pub type Pid = i32;
 pub struct FrameEvent {
     /// Linux process id that emitted the frame.
     pub pid: Pid,
-    /// Measured frametime delta.
+    /// Interval between submissions for the selected buffer stream.
     pub frametime: Duration,
     /// Execution time of the `pump()` call in nanoseconds.
     pub pump_latency_ns: u64,
